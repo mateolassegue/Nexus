@@ -1,0 +1,27 @@
+# ==============================================================================
+# Override optionnel pour permettre au conteneur LiteLLM / Backend de joindre
+# des moteurs IA locaux tournant SUR LA MACHINE HÔTE (Ollama / llama.cpp / MLX)
+# sans ouvrir d'accès Internet sortant.
+#
+# Usage :
+#   docker compose -f docker-compose.yml -f docker-compose.host-llm.yml up -d
+# ==============================================================================
+
+services:
+  backend:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - tekhnica_internal
+      - host_llm_bridge
+
+  litellm:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - tekhnica_internal
+      - host_llm_bridge
+
+networks:
+  host_llm_bridge:
+    driver: bridge

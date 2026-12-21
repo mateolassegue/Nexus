@@ -1,0 +1,55 @@
+# ==============================================================================
+# LiteLLM — Passerelle OpenAI-compatible (/v1) Tekhnica AI Cockpit
+# Permet de brancher directement VS Code / Continue / Cline / outils internes
+# sur les moteurs locaux (Ollama, llama.cpp, vLLM, MLX) sans sortie Internet.
+# ==============================================================================
+
+model_list:
+  # Modèle codeur par défaut (ex. Ollama local)
+  - model_name: tekhnica-coder
+    litellm_params:
+      model: openai/qwen2.5-coder:14b
+      api_base: http://host.docker.internal:11434/v1
+      api_key: "sk-local-ollama"
+      timeout: 60
+
+  # Modèle rapide / routage léger
+  - model_name: tekhnica-fast-fr
+    litellm_params:
+      model: openai/mistral-small-24b-instruct-q4
+      api_base: http://host.docker.internal:8081/v1
+      api_key: "sk-local-llamacpp"
+      timeout: 30
+
+  # Modèle raisonnement / audit critique (vLLM)
+  - model_name: tekhnica-audit
+    litellm_params:
+      model: openai/deepseek-r1-distill-32b
+      api_base: http://10.10.2.45:8000/v1
+      api_key: "sk-local-vllm"
+      timeout: 90
+
+  # Modèle d'embeddings RAG par défaut : BGE-M3 (1024 dimensions, multilingue FR/EN)
+  - model_name: bge-m3
+    litellm_params:
+      model: openai/BAAI/bge-m3
+      api_base: http://host.docker.internal:11434/v1
+      api_key: "sk-local-embeddings"
+      timeout: 30
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false
+  request_timeout: 60
+  num_retries: 1
+  # Fallback sécurisé si le moteur principal est indisponible
+  fallbacks:
+    - tekhnica-coder: ["tekhnica-fast-fr"]
+    - tekhnica-audit: ["tekhnica-fast-fr"]
+  # Confidentialité : ne jamais journaliser le contenu des prompts
+  turn_off_message_logging: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  disable_spend_logs: false
+  store_prompts_in_spend_logs: false

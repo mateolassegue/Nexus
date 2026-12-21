@@ -1,0 +1,345 @@
+"""Chat avec le 'Chef' (Orchestrateur) : cartes de validation Avant / Après."""
+
+import copy
+from datetime import datetime, timezone
+from typing import List
+import uuid
+import httpx
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import AgentChain, ChainVersion, ChefProposal, Tenant, User
+from app.schemas import ChefPromptRequest, ChefProposalOut
+from app.security import assert_tenant_access, get_current_user, log_audit
+from app.services.chef_orchestrator import build_chef_proposal
+from app.services.diagnostics import recompute_chain_health, resolve_node_incidents
+from app.routers.chains import _validate_node_connectors
+from app.services.ws_manager import ws_manager
+
+router = APIRouter(prefix="/api/chains/{chain_id}/chef", tags=["Chef Orchestrateur"])
+
+# Stockage léger en mémoire pour les propositions et l'historique quand l'espace a 0 chaîne (`workspace`)
+_WORKSPACE_PROPOSALS: dict[str, dict] = {}
+_WORKSPACE_HISTORY: dict[str, list[dict]] = {}
+
+
+async def _bg_unload_unused_models() -> None:
+    """Décharge d'Ollama tous les modèles hors Orchestrateur (lfm3) quand toutes les chaînes sont supprimées."""
+    async with httpx.AsyncClient(timeout=15.0, verify=False, trust_env=False) as client:
+        try:
+            r = await client.get("http://127.0.0.1:11434/api/ps")
+            if r.status_code != 200:
+                return
+            for m in r.json().get("models", []):
+                name = m.get("name", "")
+                if not name or "lfm3" in name.lower():
+                    continue
+                try:
+                    if "embed" in name.lower():
+                        await client.post("http://127.0.0.1:11434/api/embed", json={"model": name, "input": "x", "keep_alive": 0})
+                    else:
+                        await client.post("http://127.0.0.1:11434/api/generate", json={"model": name, "prompt": "", "keep_alive": 0})
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+async def _bg_activate_chain_models(nodes: list) -> None:
+    """Charge uniquement le modèle du 1er agent de la chaîne dans Ollama (économie RAM)."""
+    first_model = None
+    for n in nodes or []:
+        d = n.get("data", {}) if isinstance(n, dict) else {}
+        if d.get("node_type") in ("agent", "tool"):
+            m = (d.get("model") or "").strip()
+            if m:
+                first_model = m
+                break
+    if not first_model:
+        return
+    async with httpx.AsyncClient(timeout=30.0, verify=False, trust_env=False) as client:
+        try:
+            await client.post(
+                "http://127.0.0.1:11434/api/generate",
+                json={"model": first_model, "prompt": "", "keep_alive": "15m"},
+            )
+        except Exception:
+            pass
+
+
+def _get_chain(chain_id: str, user: User, db: Session) -> AgentChain:
+    if chain_id == "workspace":
+        tid = user.tenant_id
+        if not tid:
+            first_t = db.query(Tenant).order_by(Tenant.created_at.asc()).first()
+            tid = first_t.id if first_t else "tenant-alpha"
+        return AgentChain(
+            id="workspace",
+            tenant_id=tid,
+            name="Espace de travail (0 chaîne)",
+            category="Général",
+            status="operational",
+            nodes=[],
+            edges=[],
+            version=1,
+            avg_latency_ms=0,
+        )
+    chain = db.query(AgentChain).filter(AgentChain.id == chain_id).first()
+    if not chain:
+        raise HTTPException(status_code=404, detail="Chaîne introuvable.")
+    assert_tenant_access(user, chain.tenant_id)
+    return chain
+
+
+@router.get("/history", response_model=List[ChefProposalOut], summary="Historique du chat avec le Chef")
+def chef_history(chain_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    chain = _get_chain(chain_id, user, db)
+    q = db.query(ChefProposal).filter(ChefProposal.tenant_id == chain.tenant_id)
+    if chain.id != "workspace":
+        q = q.filter((ChefProposal.chain_id == chain.id) | (ChefProposal.chain_id.is_(None)))
+    return q.order_by(ChefProposal.created_at.asc()).limit(40).all()
+
+
+@router.post("/propose", response_model=ChefProposalOut, summary="Envoyer une instruction au Chef (génère une carte Avant/Après)")
+async def chef_propose(
+    chain_id: str,
+    payload: ChefPromptRequest,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    chain = _get_chain(chain_id, user, db)
+    result = await build_chef_proposal(db, chain, payload.message, use_llm=payload.use_llm)
+
+    status_value = "pending" if result["action_type"] == "modify" and result["after_snapshot"] else "info"
+    prop_id = f"chef-{uuid.uuid4().hex[:8]}"
+
+    # Si aucune chaîne n'existe encore (`workspace`), on mémorise la proposition + l'historique pour que Valider/Refuser et la mémoire fonctionnent
+    if chain.id == "workspace":
+        out = ChefProposalOut(
+            id=prop_id,
+            chain_id="workspace",
+            user_email=user.email,
+            user_request=payload.message.strip(),
+            assistant_reply=result["assistant_reply"],
+            action_type=result["action_type"],
+            diff_summary=result["diff_summary"],
+            before_snapshot=result["before_snapshot"],
+            after_snapshot=result["after_snapshot"],
+            mode_used=result["mode_used"],
+            status=status_value,
+            created_at=datetime.now(timezone.utc),
+            decided_at=None,
+        )
+        _WORKSPACE_PROPOSALS[prop_id] = {"tenant_id": chain.tenant_id, "out": out}
+        hist = _WORKSPACE_HISTORY.setdefault(chain.tenant_id, [])
+        hist.append({"user": payload.message.strip(), "assistant": result["assistant_reply"]})
+        if len(hist) > 12:
+            del hist[:-12]
+        return out
+
+    proposal = ChefProposal(
+        id=prop_id,
+        tenant_id=chain.tenant_id,
+        chain_id=chain.id,
+        user_email=user.email,
+        user_request=payload.message.strip(),
+        assistant_reply=result["assistant_reply"],
+        action_type=result["action_type"],
+        diff_summary=result["diff_summary"],
+        before_snapshot=result["before_snapshot"],
+        after_snapshot=result["after_snapshot"],
+        mode_used=result["mode_used"],
+        status=status_value,
+    )
+    db.add(proposal)
+    db.commit()
+    db.refresh(proposal)
+
+    # Journal technique anonymisé (ne jamais enregistrer le texte brut du prompt sensible)
+    log_audit(
+        db,
+        user.email,
+        "CHEF_PROPOSAL_CREATED",
+        "chain",
+        chain.id,
+        chain.tenant_id,
+        detail=f"Action={proposal.action_type}, mode={proposal.mode_used} (requête non journalisée)",
+    )
+    await ws_manager.broadcast_tenant(
+        chain.tenant_id,
+        {"type": "chef_proposal", "chain_id": chain.id, "proposal_id": proposal.id, "status": proposal.status},
+    )
+    return proposal
+
+
+@router.post("/{proposal_id}/apply", response_model=ChefProposalOut, summary="Valider et appliquer la proposition du Chef")
+async def chef_apply(
+    chain_id: str,
+    proposal_id: str,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if chain_id == "workspace" and proposal_id in _WORKSPACE_PROPOSALS:
+        entry = _WORKSPACE_PROPOSALS.pop(proposal_id)
+        out: ChefProposalOut = entry["out"]
+        tid = entry["tenant_id"]
+        snap = out.after_snapshot or {}
+        created_ids = []
+        for spec in snap.get("create_chains", []):
+            new_nodes = copy.deepcopy(spec.get("nodes", []))
+            _validate_node_connectors(db, tid, new_nodes)
+            new_chain = AgentChain(
+                id=f"chain-{uuid.uuid4().hex[:8]}",
+                tenant_id=tid,
+                name=spec.get("name", "Nouvelle Chaîne"),
+                description=spec.get("description", ""),
+                category=spec.get("category", "Développement"),
+                status="operational",
+                version=1,
+                nodes=new_nodes,
+                edges=copy.deepcopy(spec.get("edges", [])),
+            )
+            recompute_chain_health(db, new_chain)
+            db.add(new_chain)
+            db.flush()
+            created_ids.append(new_chain.id)
+            background_tasks.add_task(_bg_activate_chain_models, new_nodes)
+        db.commit()
+        if created_ids:
+            await ws_manager.broadcast_tenant(
+                tid,
+                {"type": "chain_updated", "chain_id": created_ids[0], "version": 1, "status": "operational"},
+            )
+        return out.model_copy(update={"status": "applied", "decided_at": datetime.now(timezone.utc)})
+
+    chain = _get_chain(chain_id, user, db)
+    proposal = (
+        db.query(ChefProposal)
+        .filter(ChefProposal.id == proposal_id, ChefProposal.chain_id == chain.id)
+        .first()
+    )
+    if not proposal:
+        raise HTTPException(status_code=404, detail="Proposition introuvable.")
+    if proposal.status != "pending" or not proposal.after_snapshot:
+        raise HTTPException(status_code=400, detail="Cette proposition ne peut plus être appliquée.")
+
+    snap = proposal.after_snapshot or {}
+    if snap.get("workspace_op"):
+        tid = chain.tenant_id
+        # Sérialise la proposition avant la suppression en cascade éventuelle de `chain`
+        proposal.status = "applied"
+        proposal.decided_at = datetime.now(timezone.utc)
+        db.flush()
+        proposal_out = ChefProposalOut.model_validate(proposal)
+
+        if snap.get("delete_all"):
+            existing = db.query(AgentChain).filter(AgentChain.tenant_id == tid).all()
+            for ch in existing:
+                db.delete(ch)
+            db.flush()
+            background_tasks.add_task(_bg_unload_unused_models)
+
+        created_ids = []
+        for spec in snap.get("create_chains", []):
+            new_nodes = copy.deepcopy(spec.get("nodes", []))
+            _validate_node_connectors(db, tid, new_nodes)
+            new_chain = AgentChain(
+                id=f"chain-{uuid.uuid4().hex[:8]}",
+                tenant_id=tid,
+                name=spec.get("name", "Nouvelle Chaîne"),
+                description=spec.get("description", ""),
+                category=spec.get("category", "Développement"),
+                status="operational",
+                version=1,
+                nodes=new_nodes,
+                edges=copy.deepcopy(spec.get("edges", [])),
+            )
+            recompute_chain_health(db, new_chain)
+            db.add(new_chain)
+            db.flush()
+            db.add(
+                ChainVersion(
+                    id=f"ver-{uuid.uuid4().hex[:8]}",
+                    chain_id=new_chain.id,
+                    tenant_id=tid,
+                    version=1,
+                    summary="Création validée via Orchestrateur",
+                    author_email=user.email,
+                    source="chef",
+                    nodes_snapshot=copy.deepcopy(new_chain.nodes),
+                    edges_snapshot=copy.deepcopy(new_chain.edges),
+                )
+            )
+            created_ids.append(new_chain.id)
+            background_tasks.add_task(_bg_activate_chain_models, new_nodes)
+
+        db.commit()
+        log_audit(db, user.email, "ORCHESTRATOR_WORKSPACE_APPLIED", "chain", created_ids[0] if created_ids else None, tid, detail=f"delete_all={snap.get('delete_all')}, created={len(created_ids)}")
+        await ws_manager.broadcast_tenant(tid, {"type": "chain_updated", "chain_id": created_ids[0] if created_ids else "", "version": 1, "status": "operational"})
+        return proposal_out
+
+    new_nodes = copy.deepcopy(snap.get("nodes", []))
+    _validate_node_connectors(db, chain.tenant_id, new_nodes)
+    chain.nodes = new_nodes
+    chain.edges = copy.deepcopy(proposal.after_snapshot.get("edges", []))
+    for n in chain.nodes:
+        if n.get("data", {}).get("status") == "operational":
+            resolve_node_incidents(db, chain.id, n["id"])
+
+    chain.version += 1
+    recompute_chain_health(db, chain)
+
+    db.add(
+        ChainVersion(
+            id=f"ver-{uuid.uuid4().hex[:8]}",
+            chain_id=chain.id,
+            tenant_id=chain.tenant_id,
+            version=chain.version,
+            summary=f"Modification validée via Chef ({len(proposal.diff_summary or [])} changement(s))",
+            author_email=user.email,
+            source="chef",
+            nodes_snapshot=copy.deepcopy(chain.nodes),
+            edges_snapshot=copy.deepcopy(chain.edges),
+        )
+    )
+
+    proposal.status = "applied"
+    proposal.decided_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(proposal)
+
+    log_audit(db, user.email, "CHEF_PROPOSAL_APPLIED", "chain", chain.id, chain.tenant_id, detail=f"Version v{chain.version}")
+    await ws_manager.broadcast_tenant(
+        chain.tenant_id,
+        {"type": "chain_updated", "chain_id": chain.id, "version": chain.version, "status": chain.status},
+    )
+    return proposal
+
+
+@router.post("/{proposal_id}/reject", response_model=ChefProposalOut, summary="Refuser la proposition du Chef")
+def chef_reject(
+    chain_id: str,
+    proposal_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    chain = _get_chain(chain_id, user, db)
+    proposal = (
+        db.query(ChefProposal)
+        .filter(ChefProposal.id == proposal_id, ChefProposal.chain_id == chain.id)
+        .first()
+    )
+    if not proposal:
+        raise HTTPException(status_code=404, detail="Proposition introuvable.")
+    if proposal.status != "pending":
+        raise HTTPException(status_code=400, detail="Cette proposition est déjà traitée.")
+
+    proposal.status = "rejected"
+    proposal.decided_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(proposal)
+    log_audit(db, user.email, "CHEF_PROPOSAL_REJECTED", "chain", chain.id, chain.tenant_id, detail=f"Proposition {proposal.id}")
+    return proposal

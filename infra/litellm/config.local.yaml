@@ -1,0 +1,42 @@
+# Configuration LiteLLM locale Windows (branchée directement sur Ollama RTX 4060)
+# Usage optionnel :
+#   litellm --config infra/litellm/config.local.yaml --host 127.0.0.1 --port 4000
+
+model_list:
+  - model_name: tekhnica-coder
+    litellm_params:
+      model: openai/qwen2.5-coder:3b
+      api_base: http://127.0.0.1:11434/v1
+      api_key: "ollama"
+      timeout: 60
+
+  - model_name: tekhnica-fast-fr
+    litellm_params:
+      model: openai/lfm3:1.7b
+      api_base: http://127.0.0.1:11434/v1
+      api_key: "ollama"
+      timeout: 45
+
+  - model_name: tekhnica-audit
+    litellm_params:
+      model: openai/qwen35-4b:latest
+      api_base: http://127.0.0.1:11434/v1
+      api_key: "ollama"
+      timeout: 90
+
+  - model_name: nomic-embed
+    litellm_params:
+      model: openai/nomic-embed-text:latest
+      api_base: http://127.0.0.1:11434/v1
+      api_key: "ollama"
+      timeout: 60
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false
+  request_timeout: 60
+  num_retries: 1
+  turn_off_message_logging: true
+  fallbacks:
+    - tekhnica-audit: ["tekhnica-fast-fr"]
+    - tekhnica-coder: ["tekhnica-fast-fr"]

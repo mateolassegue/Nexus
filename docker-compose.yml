@@ -1,0 +1,216 @@
+# ==============================================================================
+# Tekhnica AI Cockpit — Stack Docker Compose durcie & prête pour hors-ligne
+# - Réseau interne isolé (`internal: true`) : zéro sortie Internet par défaut
+# - Conteneurs non-root, read_only, no-new-privileges, cap_drop ALL
+# - Compatible Docker rootless (ports unprivilégiés 8080/8443 sur 127.0.0.1)
+# - Profil optionnel `automation` pour activer n8n (ERP Odoo, mails, cron)
+# ==============================================================================
+
+name: tekhnica-ai-cockpit
+
+services:
+  # ----------------------------------------------------------------------------
+  # 1. Reverse Proxy HTTPS local (Caddy, certificats internes auto-signés)
+  # ----------------------------------------------------------------------------
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    user: "1000:1000"
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:8080"
+      - "127.0.0.1:${HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ./infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 128m
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    networks:
+      - tekhnica_internal
+
+  # ----------------------------------------------------------------------------
+  # 2. Frontend React / Vite (servi en statique non-root via Caddy/Nginx)
+  # ----------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+      - /var/cache/nginx:size=32m,nosuid,nodev
+      - /var/run:size=8m,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - tekhnica_internal
+
+  # ----------------------------------------------------------------------------
+  # 3. Backend FastAPI (API REST + WebSockets + Auth JWT HttpOnly + Multi-tenant)
+  # ----------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      COOKIE_SECURE: "true"
+      DATABASE_URL: sqlite:////app/data/tekhnica.db
+      QDRANT_URL: http://qdrant:6333
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-m3}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1024}
+      LITELLM_URL: http://litellm:4000/v1
+      NAS_ROOT_PATH: /mnt/nas
+      DEMO_MODE: ${DEMO_MODE:-true}
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+    volumes:
+      - backend_data:/app/data
+      - ./data/nas-demo:/mnt/nas:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      qdrant:
+        condition: service_started
+    networks:
+      - tekhnica_internal
+
+  # ----------------------------------------------------------------------------
+  # 4. Base Vectorielle RAG — Qdrant (collections isolées par entreprise, BGE-M3)
+  # ----------------------------------------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    restart: unless-stopped
+    user: "1000:1000"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+      - ./infra/qdrant/config.yaml:/qdrant/config/production.yaml:ro
+    environment:
+      QDRANT__SERVICE__ENABLE_STATIC_CONTENT: "false"
+      QDRANT__TELEMETRY_DISABLED: "true"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 1g
+    networks:
+      - tekhnica_internal
+
+  # ----------------------------------------------------------------------------
+  # 5. Passerelle LiteLLM (/v1 OpenAI-compatible pour VS Code / Continue / Cline)
+  # ----------------------------------------------------------------------------
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    restart: unless-stopped
+    user: "1000:1000"
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--host", "0.0.0.0"]
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-tekhnica-local-dev-changez-moi}
+      LITELLM_LOG: WARNING
+      DO_NOT_TRACK: "1"
+      TELEMETRY: "False"
+    volumes:
+      - ./infra/litellm/config.yaml:/app/config.yaml:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 768m
+    networks:
+      - tekhnica_internal
+
+  # ----------------------------------------------------------------------------
+  # 6. Automatisations métiers — n8n (profil optionnel `automation`)
+  #    Lancer avec : docker compose --profile automation up -d
+  # ----------------------------------------------------------------------------
+  n8n:
+    image: n8nio/n8n:1.80.5
+    profiles: ["automation"]
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: https
+      N8N_PATH: /n8n/
+      WEBHOOK_URL: https://localhost:${HTTPS_PORT:-8443}/n8n/
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-changez-moi-cle-n8n-32-caracteres-min}
+      GENERIC_TIMEZONE: Europe/Paris
+    volumes:
+      - n8n_data:/home/node/.n8n
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 768m
+    networks:
+      - tekhnica_internal
+
+# ------------------------------------------------------------------------------
+# Réseau strictement interne : zéro accès Internet sortant (air-gapped ready)
+# Pour joindre un serveur llama.cpp/Ollama sur l'hôte, utiliser un override
+# Compose dédié sur un réseau host-only filtré (voir README.md).
+# ------------------------------------------------------------------------------
+networks:
+  tekhnica_internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  caddy_data:
+  caddy_config:
+  backend_data:
+  qdrant_storage:
+  n8n_data:
