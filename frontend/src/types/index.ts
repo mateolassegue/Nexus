@@ -336,10 +336,155 @@ export interface ClusterGpuInfo {
   power_limit_w: number | null;
 }
 
+export interface ClusterNetworkInfo {
+  hostname: string;
+  lan_ip: string;
+  active_port: number;
+  access_url: string;
+  local_url: string;
+  port_candidates: number[];
+  port_fallback_used: boolean;
+}
+
+export interface ResourceMemoryEnv {
+  label: string;
+  mode: 'auto' | 'manual';
+  manual_limit_gb: number | null;
+  reserve_os_gb: number;
+  physical_total_gb: number;
+  ram_total_gb: number;
+  ram_used_gb: number;
+  ram_free_gb: number;
+  gpu_total_gb: number;
+  gpu_used_gb: number;
+  gpu_free_gb: number;
+  is_unified_memory: boolean;
+  other_programs_gb: number;
+  models_loaded_gb: number;
+  models_vram_gb: number;
+  models_ram_gb: number;
+  dynamic_max_gb: number;
+  effective_budget_gb: number;
+  headroom_now_gb: number;
+  budget_used_pct: number;
+  capped_by_live_load: boolean;
+  recommended_max_models: number;
+}
+
+export interface ResourceStorageEnv {
+  label: string;
+  mode: 'auto' | 'manual';
+  manual_limit_gb: number | null;
+  reserve_os_gb: number;
+  disk_total_gb: number;
+  disk_used_gb: number;
+  disk_free_gb: number;
+  other_disk_used_gb: number;
+  nexus_total_gb: number;
+  breakdown: {
+    models_disk_gb: number;
+    ai_memory_gb: number;
+    presets_and_chains_gb: number;
+    ai_memory_mb: number;
+    presets_and_chains_mb: number;
+  };
+  counts: {
+    models_installed: number;
+    vault_files: number;
+    nas_files: number;
+    presets: number;
+    enterprise_templates: number;
+    active_chains: number;
+  };
+  dynamic_max_gb: number;
+  effective_budget_gb: number;
+  remaining_gb: number;
+  budget_used_pct: number;
+  capped_by_free_space: boolean;
+}
+
+export interface ModelCompatibilityItem {
+  id: string;
+  role: string;
+  specialty: string;
+  required_gb: number;
+  installed: boolean;
+  loaded: boolean;
+  fits_memory_budget: boolean;
+  fits_now: boolean;
+  fits_storage: boolean;
+  tier: 'gpu_optimal' | 'ram_offload' | 'too_large';
+}
+
+export interface OrchestratorCandidate {
+  id: string;
+  tier: string;
+  perf_score: number;
+  recommendation_score: number;
+  title: string;
+  required_gb: number;
+  summary: string;
+  strengths: string[];
+  installed: boolean;
+  loaded: boolean;
+  fits_memory: boolean;
+  fits_gpu_fast: boolean;
+  fits_storage: boolean;
+  boss_share_pct: number;
+  remaining_for_workers_gb: number;
+  remaining_after_workers_gb: number;
+  max_worker_label: string;
+  ref_kind: string;
+  recommended: boolean;
+}
+
+export interface OnboardingStarterIntent {
+  label: string;
+  prompt: string;
+  pole: string;
+}
+
+export interface ClusterOnboarding {
+  state: 'needs_orchestrator' | 'needs_chains' | 'ready';
+  clean_start: boolean;
+  ollama_online: boolean;
+  orchestrator_mode: 'auto' | 'manual';
+  elastic_active: boolean;
+  configured_orchestrator: string | null;
+  nominal_orchestrator: string | null;
+  scale_reason: string | null;
+  orchestrator_installed: boolean;
+  orchestrator_loaded: boolean;
+  chains_count: number;
+  active_workers_gb: number;
+  analysis_summary: {
+    memory_budget_gb: number;
+    gpu_total_gb: number;
+    ram_free_gb: number;
+    ram_total_gb: number;
+    storage_remaining_gb: number;
+    storage_free_gb: number;
+    recommended_max_models: number;
+  };
+  recommended_orchestrator: OrchestratorCandidate;
+  orchestrator_candidates: OrchestratorCandidate[];
+  starter_intents: OnboardingStarterIntent[];
+}
+
+export interface ClusterResources {
+  scanned_at: string;
+  network: ClusterNetworkInfo;
+  memory_env: ResourceMemoryEnv;
+  storage_env: ResourceStorageEnv;
+  model_compatibility: ModelCompatibilityItem[];
+}
+
 export interface ClusterStatus {
   ollama_online: boolean;
   ollama_url: string;
   cluster_label: string;
+  hardware_profile?: string;
+  recommended_max_models?: number;
   vram_total_gb: number;
   vram_used_gb: number;
   vram_free_gb: number;
@@ -362,6 +507,9 @@ export interface ClusterStatus {
   missing_models?: string[];
   gpus: ClusterGpuInfo[];
   models: ClusterModel[];
+  network?: ClusterNetworkInfo;
+  resources?: ClusterResources;
+  onboarding?: ClusterOnboarding;
 }
 
 export interface ChainRunStep {

@@ -23,10 +23,32 @@ from app.security import decrypt_secret
 from app.services.ai_connector import validate_connector_url
 from app.services.diagnostics import recompute_chain_health, record_incident, resolve_node_incidents
 from app.services.local_rag import search_tenant_documents
+from app.services.resource_manager import estimate_model_size_gb, get_configured_orchestrator
+from app.services.skill_guardrails import apply_skill_guardrails, check_python_syntax
 from app.services.ws_manager import ws_manager
 
 _settings = get_settings()
-ORCHESTRATOR_PREFIX = "lfm3"
+
+
+def _is_active_boss(model_name: str) -> bool:
+    """Retourne True si `model_name` correspond au Boss/Orchestrateur actuellement configuré."""
+    low = (model_name or "").strip().lower()
+    if not low:
+        return False
+    boss = (get_configured_orchestrator() or "").strip().lower()
+    if boss:
+        return low == boss or low.startswith(f"{boss}:") or boss.startswith(f"{low}:")
+    return "lfm3" in low
+
+
+def _next_agent_model(ordered_nodes: List[Dict[str, Any]], current_idx: int, connectors: Dict[str, Connector]) -> str:
+    """Regarde le modèle qui sera utilisé par la prochaine étape agent/tool (pour éviter un reload inutile)."""
+    for nxt in ordered_nodes[current_idx + 1:]:
+        nd = nxt.get("data", {}) if isinstance(nxt, dict) else {}
+        if nd.get("node_type") in ("agent", "tool"):
+            conn = connectors.get(nd.get("connector_id", ""))
+            return (nd.get("model") or (conn.default_model if conn else "") or "").strip()
+    return ""
 
 
 async def _ollama_loaded_models(ollama_root: str) -> set[str]:
@@ -127,8 +149,10 @@ async def execute_chain_real(
         ollama_root = ollama_root[:-3]
     initially_loaded = await _ollama_loaded_models(ollama_root)
     invoked_ollama_models: set[str] = set()
+    vram_swaps: List[Dict[str, Any]] = []
+    auto_rested: List[str] = []
 
-    for n in ordered_nodes:
+    for node_idx, n in enumerate(ordered_nodes):
         nid = n["id"]
         d = node_by_id[nid].setdefault("data", {})
         ntype = d.get("node_type", "agent")
@@ -205,6 +229,13 @@ async def execute_chain_real(
                     "sources": [h["source"] for h in hits],
                     "preview": f"{len(hits)} passage(s) trouvé(s) via {rag_res.get('model')} ({dur} ms).",
                 })
+                # Relais VRAM : libère immédiatement le modèle d'embedding après la recherche RAG
+                rag_mdl = (rag_res.get("model") or "").strip()
+                if rag_mdl and rag_mdl not in initially_loaded and not _is_active_boss(rag_mdl):
+                    await _ollama_unload_quiet(ollama_root, rag_mdl)
+                    if rag_mdl not in auto_rested:
+                        auto_rested.append(rag_mdl)
+                    vram_swaps.append({"step": label, "model": rag_mdl, "action": "unloaded_after_step"})
             except Exception as exc:
                 dur = int((time.perf_counter() - started) * 1000)
                 err_msg = f"RAG indisponible : {type(exc).__name__} — {str(exc)[:140]}"
@@ -310,9 +341,39 @@ async def execute_chain_real(
             "temperature": temperature,
             "max_tokens": max(max_tokens, 512),
         }
-        if conn.connector_type == "ollama" or "11434" in url:
-            body["reasoning_effort"] = "none"
+        node_skills = d.get("skills") or []
+        if "json_strict" in node_skills and "devops" not in label.lower():
+            body["response_format"] = {"type": "json_object"}
+        is_ollama_local = (conn.connector_type == "ollama" or "11434" in url) and ("127.0.0.1:11434" in url or "localhost:11434" in url)
+        node_skills = list(d.get("skills") or [])
+        wants_json_strict = (
+            ("json_strict" in node_skills and "devops" not in label.lower())
+            or "extracteur factures" in label.lower()
+            or "coordinateur erp" in label.lower()
+        )
+        if is_ollama_local:
             invoked_ollama_models.add(model_name)
+            # Boss Élastique : si cet agent spécialiste est lourd, rétrograde le Boss avant de charger le spécialiste
+            if not _is_active_boss(model_name):
+                try:
+                    from app.routers.cluster import ensure_elastic_boss_fit
+                    elastic = await ensure_elastic_boss_fit(
+                        db,
+                        required_worker_gb=estimate_model_size_gb(model_name),
+                        force_upgrade=False,
+                        actor_email="chain_runner",
+                        tenant_id=chain.tenant_id,
+                    )
+                    if elastic.get("action") == "downgrade":
+                        vram_swaps.append({
+                            "step": label,
+                            "model": elastic.get("to_model"),
+                            "action": "elastic_boss_downgrade",
+                            "detail": elastic.get("reason"),
+                        })
+                except Exception:
+                    pass
+            vram_swaps.append({"step": label, "model": model_name, "action": "loaded_for_step"})
 
         try:
             await ws_manager.broadcast_tenant(
@@ -320,31 +381,49 @@ async def execute_chain_real(
                 {"type": "model_busy", "model": model_name, "chain_id": chain.id, "label": label},
             )
             async with httpx.AsyncClient(timeout=timeout_sec, verify=False, trust_env=False) as client:
-                resp = await client.post(url, headers=headers, json=body)
-                # Si le modèle configuré n'est pas installé dans Ollama, bascule automatiquement sur un vrai modèle local installé
-                if resp.status_code == 404 and "11434" in url:
-                    tags_r = await client.get("http://127.0.0.1:11434/api/tags", timeout=5.0)
-                    if tags_r.status_code == 200:
-                        avail = [
-                            m.get("name", "")
-                            for m in tags_r.json().get("models", [])
-                            if m.get("name") and "embed" not in m.get("name", "").lower()
-                        ]
-                        is_code_node = "code" in label.lower() or "coder" in model_name.lower()
-                        preferred = (
-                            ("qwen2.5-coder:3b", "qwen3.5:4b", "lfm3:1.7b")
-                            if is_code_node
-                            else ("qwen3.5:4b", "qwen3:4b", "lfm3:1.7b", "qwen2.5-coder:3b")
-                        )
-                        fallback_model = next(
-                            (p for p in preferred if p in avail),
-                            avail[0] if avail else None,
-                        )
-                        if fallback_model:
-                            model_name = fallback_model
-                            body["model"] = model_name
-                            invoked_ollama_models.add(model_name)
-                            resp = await client.post(url, headers=headers, json=body)
+                if is_ollama_local:
+                    # Utilise /api/chat natif Ollama avec think=false (évite les boucles <think> >90s sur qwen3.5/deepseek-r1)
+                    # et format="json" natif GBNF pour json_strict !
+                    ollama_chat_url = f"{ollama_root}/api/chat"
+                    ollama_body: Dict[str, Any] = {
+                        "model": model_name,
+                        "stream": False,
+                        "think": False,
+                        "messages": body["messages"],
+                        "options": {
+                            "temperature": temperature,
+                            "num_predict": max(max_tokens, 512),
+                        },
+                    }
+                    if wants_json_strict:
+                        ollama_body["format"] = "json"
+                    resp = await client.post(ollama_chat_url, json=ollama_body)
+                    if resp.status_code == 404:
+                        tags_r = await client.get(f"{ollama_root}/api/tags", timeout=5.0)
+                        if tags_r.status_code == 200:
+                            avail = [
+                                m.get("name", "")
+                                for m in tags_r.json().get("models", [])
+                                if m.get("name") and "embed" not in m.get("name", "").lower()
+                            ]
+                            is_code_node = "code" in label.lower() or "coder" in model_name.lower()
+                            boss_now = get_configured_orchestrator() or ""
+                            preferred = (
+                                ("qwen2.5-coder:32b", "qwen2.5-coder:14b", "qwen2.5-coder:7b", "qwen2.5-coder:3b", "qwen2.5-coder:1.5b", boss_now, "qwen3.5:9b-q4_K_M", "qwen3.5:4b", "lfm3:1.7b")
+                                if is_code_node
+                                else (boss_now, "qwen3.5:9b-q4_K_M", "qwen3.5:4b", "lfm3:1.7b")
+                            )
+                            fallback_model = next(
+                                (p for p in preferred if p and p in avail),
+                                avail[0] if avail else None,
+                            )
+                            if fallback_model:
+                                model_name = fallback_model
+                                ollama_body["model"] = model_name
+                                invoked_ollama_models.add(model_name)
+                                resp = await client.post(ollama_chat_url, json=ollama_body)
+                else:
+                    resp = await client.post(url, headers=headers, json=body)
             dur = int((time.perf_counter() - started) * 1000)
 
             if resp.status_code != 200:
@@ -372,14 +451,56 @@ async def execute_chain_real(
                 break
 
             res_json = resp.json()
-            msg_obj = res_json.get("choices", [{}])[0].get("message", {}) or {}
-            reply_text = (msg_obj.get("content") or "").strip()
-            if not reply_text and msg_obj.get("reasoning"):
-                reply_text = str(msg_obj.get("reasoning")).strip()
-            usage = res_json.get("usage") or {}
-            tok_in = int(usage.get("prompt_tokens") or max(1, len(context_text) // 4))
-            tok_out = int(usage.get("completion_tokens") or max(1, len(reply_text) // 4))
-            tps = round(tok_out / max(0.05, dur / 1000.0), 1)
+            if is_ollama_local:
+                msg_obj = res_json.get("message") or {}
+                reply_text = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+                tok_in = int(res_json.get("prompt_eval_count") or max(1, len(context_text) // 4))
+                tok_out = int(res_json.get("eval_count") or max(1, len(reply_text) // 4))
+                eval_ns = int(res_json.get("eval_duration") or 0)
+                tps = round(tok_out / (eval_ns / 1e9), 1) if eval_ns > 0 else round(tok_out / max(0.05, dur / 1000.0), 1)
+            else:
+                msg_obj = res_json.get("choices", [{}])[0].get("message", {}) or {}
+                reply_text = (msg_obj.get("content") or "").strip()
+                if not reply_text and msg_obj.get("reasoning"):
+                    reply_text = str(msg_obj.get("reasoning")).strip()
+                usage = res_json.get("usage") or {}
+                tok_in = int(usage.get("prompt_tokens") or max(1, len(context_text) // 4))
+                tok_out = int(usage.get("completion_tokens") or max(1, len(reply_text) // 4))
+                tps = round(tok_out / max(0.05, dur / 1000.0), 1)
+
+            # Auto-réparation AST 1-coup si un petit modèle codeur génère une SyntaxError Python
+            if is_ollama_local and ("code_gen" in node_skills or "codeur" in label.lower()):
+                ast_ok, ast_err = check_python_syntax(reply_text)
+                if not ast_ok and ast_err:
+                    try:
+                        async with httpx.AsyncClient(timeout=timeout_sec, verify=False, trust_env=False) as client:
+                            repair_resp = await client.post(
+                                f"{ollama_root}/api/chat",
+                                json={
+                                    "model": model_name,
+                                    "stream": False,
+                                    "think": False,
+                                    "messages": [
+                                        {"role": "system", "content": system_prompt},
+                                        {"role": "user", "content": user_payload_content},
+                                        {"role": "assistant", "content": reply_text},
+                                        {
+                                            "role": "user",
+                                            "content": f"Erreur de syntaxe détectée ({ast_err}). Corrige le code et renvoie UNIQUEMENT un bloc ```python``` valide et complet.",
+                                        },
+                                    ],
+                                    "options": {"temperature": 0.0, "num_predict": max(max_tokens, 512)},
+                                },
+                            )
+                            if repair_resp.status_code == 200:
+                                fixed = ((repair_resp.json().get("message") or {}).get("content") or "").strip()
+                                if fixed and check_python_syntax(fixed)[0]:
+                                    reply_text = fixed
+                    except Exception:
+                        pass
+
+            # Garde-fous déterministes skills (contrôle arithmétique TVA, anti-invention SKU ERP, JSON pur)
+            reply_text = apply_skill_guardrails(reply_text, node_skills, user_input=user_input, label=label)
 
             total_tokens_run += tok_in + tok_out
             total_latency_ms += dur
@@ -428,6 +549,19 @@ async def execute_chain_real(
                 "output": reply_text,
             })
 
+            # Relais VRAM Multi-Agents : décharge immédiatement ce spécialiste si l'étape suivante utilise un autre modèle
+            if conn.connector_type == "ollama" or "11434" in url:
+                next_mdl = _next_agent_model(ordered_nodes, node_idx, connectors)
+                if next_mdl != model_name and not _is_active_boss(model_name) and model_name not in initially_loaded:
+                    await _ollama_unload_quiet(ollama_root, model_name)
+                    if model_name not in auto_rested:
+                        auto_rested.append(model_name)
+                    vram_swaps.append({"step": label, "model": model_name, "action": "unloaded_after_step"})
+                    await ws_manager.broadcast_tenant(
+                        chain.tenant_id,
+                        {"type": "model_idle", "model": model_name, "chain_id": chain.id},
+                    )
+
         except httpx.TimeoutException:
             dur = int((time.perf_counter() - started) * 1000)
             err_msg = f"Timeout > {int(timeout_sec)}s sur {conn.base_url} ({model_name})"
@@ -459,13 +593,12 @@ async def execute_chain_real(
             step_traces.append({"node_id": nid, "label": label, "node_type": ntype, "status": "error", "latency_ms": dur, "error": err_msg})
             break
 
-    # Mode « Atelier léger » : renvoie en Salle de repos les modèles ouvriers chargés à la volée
-    # (ne touche jamais à l'Orchestrateur permanent ni aux modèles déjà actifs avant le run)
-    auto_rested: List[str] = []
+    # Nettoyage final : garantit qu'aucun modèle ouvrier temporaire ne reste bloqué en VRAM après la chaîne
     for mdl in invoked_ollama_models:
-        if mdl not in initially_loaded and ORCHESTRATOR_PREFIX not in mdl.lower():
+        if mdl not in initially_loaded and not _is_active_boss(mdl) and mdl not in auto_rested:
             await _ollama_unload_quiet(ollama_root, mdl)
             auto_rested.append(mdl)
+            vram_swaps.append({"step": "cleanup", "model": mdl, "action": "unloaded_after_run"})
 
     chain.nodes = nodes
     chain.total_executions += 1
@@ -496,5 +629,6 @@ async def execute_chain_real(
         "final_output": final_output,
         "steps": step_traces,
         "auto_rested_models": auto_rested,
+        "vram_swaps": vram_swaps,
         "chain_status": chain.status,
     }

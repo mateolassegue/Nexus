@@ -12,11 +12,13 @@ venv/
 backend/data/*.db
 backend/data/*.db-*
 backend/data/rag_index/
+backend/data/resource_policy.json
 data/vaults/
 
 # Node / Frontend
 frontend/node_modules/
 frontend/dist/
+frontend/tsconfig.tsbuildinfo
 *.log
 
 # OS / IDE

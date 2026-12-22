@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     app_env: str = "development"
     demo_mode: bool = True
     seed_demo_data: bool = True
+    clean_start: bool = False
 
     secret_key: str = "dev-only-tekhnica-jwt-secret-key-change-in-production-2026"
     encryption_key: str = ""
@@ -39,6 +40,11 @@ class Settings(BaseSettings):
     nas_root_path: str = "/mnt/nas"
     egress_offline_mode: bool = False
     ram_ceiling_pct: int = 78
+
+    # Réseau & gestion dynamique des ressources (auto-détectés par nexus.py)
+    active_port: int = 8000
+    lan_ip: str = ""
+    resource_policy_path: str = "./data/resource_policy.json"
 
     @property
     def cors_origin_list(self) -> List[str]:

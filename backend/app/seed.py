@@ -226,8 +226,16 @@ def _build_presets() -> list[dict]:
     ]
 
 
-def seed_database(db: Session) -> None:
-    """Peuple la base si elle est vide (entièrement idempotent)."""
+def seed_database(db: Session, clean_start: bool = False) -> None:
+    """Peuple la base si elle est vide (entièrement idempotent).
+
+    En mode `clean_start=True` (installation vierge par défaut) :
+    - Crée uniquement les espaces, comptes utilisateurs, le connecteur Ollama local
+      et la bibliothèque de presets.
+    - Ne crée AUCUNE chaîne d'agents ni aucun modèle actif : l'utilisateur valide
+      d'abord son Orchestrateur après l'analyse matérielle, puis l'Orchestrateur
+      propose les agents et chaînes adaptés à son besoin.
+    """
     if db.query(User).first() is not None:
         return
 
@@ -305,6 +313,39 @@ def seed_database(db: Session) -> None:
         is_active=True,
     )
     db.add_all([admin_user, alpha_user, beta_user])
+
+    # --- 5 (clean_start) : installation vierge sans IA active ni chaîne ---
+    if clean_start:
+        for p_data in _build_presets():
+            db.add(Preset(**p_data))
+        db.add_all([
+            Connector(
+                id="conn-alpha-ollama",
+                tenant_id=alpha.id,
+                name="Ollama Local",
+                connector_type="ollama",
+                base_url="http://127.0.0.1:11434/v1",
+                api_key_encrypted=None,
+                default_model="",
+                available_models=[],
+                status="unknown",
+                is_simulated=False,
+            ),
+            Connector(
+                id="conn-beta-ollama",
+                tenant_id=beta.id,
+                name="Ollama Local",
+                connector_type="ollama",
+                base_url="http://127.0.0.1:11434/v1",
+                api_key_encrypted=None,
+                default_model="",
+                available_models=[],
+                status="unknown",
+                is_simulated=False,
+            ),
+        ])
+        db.commit()
+        return
 
     # --- 3. Connecteurs Alpha ---
     conn_alpha_ollama = Connector(

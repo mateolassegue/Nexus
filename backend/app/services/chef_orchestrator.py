@@ -111,7 +111,9 @@ async def build_chef_proposal(
                 for c in all_chains
             )
             models_list = ", ".join((online_real.available_models or [online_real.default_model])[:8])
-            orch_model = next(
+            from app.services.resource_manager import get_configured_orchestrator
+            configured_orch = get_configured_orchestrator()
+            orch_model = configured_orch or next(
                 (m for m in (online_real.available_models or []) if "lfm3" in m.lower()),
                 online_real.default_model,
             )
@@ -187,34 +189,36 @@ async def build_chef_proposal(
             orch_messages.append({"role": "user", "content": user_message})
 
             try:
+                from app.services.resource_manager import get_configured_orchestrator
+                primary_orch = get_configured_orchestrator() or "qwen3.5:4b"
                 async with httpx.AsyncClient(timeout=30.0, verify=False, trust_env=False) as client:
                     r = await client.post(
-                        "http://127.0.0.1:11434/v1/chat/completions",
+                        "http://127.0.0.1:11434/api/chat",
                         json={
-                            "model": "qwen3.5:4b",
+                            "model": primary_orch,
+                            "stream": False,
+                            "think": False,
                             "messages": orch_messages,
-                            "temperature": 0.25,
-                            "max_tokens": 220,
-                            "reasoning_effort": "none",
+                            "options": {"temperature": 0.25, "num_predict": 220},
                         },
                     )
-                    if r.status_code == 404:
+                    if r.status_code == 404 and primary_orch != "lfm3:1.7b":
                         r = await client.post(
-                            "http://127.0.0.1:11434/v1/chat/completions",
+                            "http://127.0.0.1:11434/api/chat",
                             json={
                                 "model": "lfm3:1.7b",
+                                "stream": False,
+                                "think": False,
                                 "messages": [
                                     {"role": "system", "content": sys_p},
                                     {"role": "user", "content": user_message},
                                 ],
-                                "temperature": 0.25,
-                                "max_tokens": 180,
-                                "reasoning_effort": "none",
+                                "options": {"temperature": 0.25, "num_predict": 180},
                             },
                         )
                     if r.status_code == 200:
-                        msg_obj = (r.json().get("choices") or [{}])[0].get("message") or {}
-                        txt = (msg_obj.get("content") or msg_obj.get("reasoning") or "").strip()
+                        msg_obj = r.json().get("message") or {}
+                        txt = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
                         if txt:
                             llm_note = txt
                             mode_used = "llm"

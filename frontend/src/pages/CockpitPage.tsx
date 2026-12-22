@@ -231,6 +231,9 @@ export const CockpitPage: React.FC = () => {
   const [sending, setSending] = useState(false);
   const [busyModel, setBusyModel] = useState<string | null>(null);
   const [purging, setPurging] = useState(false);
+  const [selectedOrchCandidate, setSelectedOrchCandidate] = useState<string>('');
+  const [selectedOrchMode, setSelectedOrchMode] = useState<'auto' | 'manual'>('auto');
+  const [activatingOrch, setActivatingOrch] = useState(false);
   const [tick, setTick] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -325,8 +328,35 @@ export const CockpitPage: React.FC = () => {
     () => (cluster?.models || []).filter((m) => !m.active),
     [cluster],
   );
+  const onboarding = cluster?.onboarding;
+  const needsOrchestrator = onboarding?.state === 'needs_orchestrator';
+  const needsChains = onboarding?.state === 'needs_chains';
+
+  useEffect(() => {
+    if (onboarding?.recommended_orchestrator?.id && !selectedOrchCandidate) {
+      setSelectedOrchCandidate(onboarding.recommended_orchestrator.id);
+    }
+  }, [onboarding?.recommended_orchestrator?.id, selectedOrchCandidate]);
+
+  const handleActivateOrchestrator = async (modelId: string, mode: 'auto' | 'manual' = selectedOrchMode) => {
+    if (!modelId || activatingOrch) return;
+    setActivatingOrch(true);
+    try {
+      const res = await apiFetch<{ message?: string }>('/api/cluster/onboarding/orchestrator', {
+        method: 'POST',
+        body: JSON.stringify({ model: modelId, mode }),
+      });
+      await loadData();
+      notify(res.message || `Orchestrateur ${modelId} activé.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Impossible d'activer l'Orchestrateur.");
+    } finally {
+      setActivatingOrch(false);
+    }
+  };
+
   const chefModel: ClusterModel | undefined = useMemo(
-    () => (cluster?.models || []).find((m) => m.is_chef) || cluster?.models[0],
+    () => (cluster?.models || []).find((m) => m.is_chef),
     [cluster],
   );
   const selectedModel: ClusterModel | undefined = useMemo(
@@ -521,33 +551,183 @@ export const CockpitPage: React.FC = () => {
                   )}
                 </div>
                 <div className="min-w-0">
-                  <h2 className="font-headline text-headline-sm text-on-surface">Orchestrateur</h2>
+                  <div className="flex items-center gap-1.5">
+                    <h2 className="font-headline text-headline-sm text-on-surface">Orchestrateur</h2>
+                    {onboarding?.elastic_active && (
+                      <span
+                        title={onboarding.scale_reason || 'Boss Élastique : adapte automatiquement sa taille selon les autres modèles'}
+                        className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-primary"
+                      >
+                        Élastique
+                      </span>
+                    )}
+                  </div>
+                  {onboarding?.configured_orchestrator ? (
+                    <div className="truncate font-mono text-[10px] text-success">
+                      ● {onboarding.configured_orchestrator}
+                    </div>
+                  ) : needsOrchestrator ? (
+                    <div className="truncate font-mono text-[10px] text-on-surface-variant">
+                      En attente d&apos;activation
+                    </div>
+                  ) : null}
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Fil de messages — Organisation des chaînes & modèles uniquement */}
+          {/* Fil de messages — Parcours guidé 1) Choix Orchestrateur -> 2) Proposition chaînes/agents */}
           <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-3.5">
-            {chefHistory.length === 0 && (
-              <div className="space-y-2.5 rounded-md bg-surface-container-low p-3 text-xs leading-relaxed text-on-surface-variant">
-                  <p>
-                    Demandez à l’Orchestrateur d’organiser vos <strong className="text-on-surface">chaînes d’agents</strong> et vos <strong className="text-on-surface">modèles</strong>.
+            {needsOrchestrator && onboarding ? (
+              <div className="space-y-3 rounded-lg border border-primary/40 bg-surface-container-low p-3 text-xs">
+                <div className="space-y-1">
+                  <div className="inline-flex items-center gap-1.5 rounded-full border border-success/30 bg-success/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-success">
+                    ✓ Analyse perf / mémoire terminée
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-on-surface-variant">
+                    Recommandation basée uniquement sur la <strong className="text-on-surface">performance et la mémoire disponible</strong> (en gardant ≥ 70 % de place pour vos autres modèles) :
                   </p>
-                <div className="flex flex-col gap-1.5">
-                  {CHEF_SUGGESTIONS.map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      onClick={() => sendChefMessage(s)}
-                      className="rounded border border-outline-variant bg-surface-container px-2.5 py-1.5 text-left text-[11px] text-primary transition hover:border-primary"
-                    >
-                      « {s} »
-                    </button>
-                  ))}
                 </div>
+
+                {/* Mode Boss Élastique vs Fixe */}
+                <div className="inline-flex w-full rounded-md border border-outline-variant bg-surface-container-lowest p-0.5 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedOrchMode('auto')}
+                    className={`flex-1 rounded px-2 py-1 font-semibold transition ${
+                      selectedOrchMode === 'auto'
+                        ? 'bg-primary text-on-primary'
+                        : 'text-on-surface-variant hover:text-on-surface'
+                    }`}
+                  >
+                    Auto · Boss Élastique
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedOrchMode('manual')}
+                    className={`flex-1 rounded px-2 py-1 font-semibold transition ${
+                      selectedOrchMode === 'manual'
+                        ? 'bg-primary text-on-primary'
+                        : 'text-on-surface-variant hover:text-on-surface'
+                    }`}
+                  >
+                    Manuel · Fixe
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  {onboarding.orchestrator_candidates.map((cand) => {
+                    const isSelected = (selectedOrchCandidate || onboarding.recommended_orchestrator.id) === cand.id;
+                    const disabled = !cand.fits_memory || !cand.fits_storage;
+                    return (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        disabled={disabled || activatingOrch}
+                        onClick={() => setSelectedOrchCandidate(cand.id)}
+                        className={`w-full rounded-md border p-2.5 text-left transition ${
+                          isSelected
+                            ? 'border-primary bg-primary/15'
+                            : 'border-outline-variant bg-surface-container-lowest hover:border-primary/60'
+                        } disabled:cursor-not-allowed disabled:opacity-45`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate font-mono text-[11px] font-semibold text-on-surface">
+                            {cand.id}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {cand.recommended && (
+                              <span className="rounded bg-primary px-1.5 py-0.5 text-[9px] font-bold text-on-primary">
+                                Recommandé
+                              </span>
+                            )}
+                            <span className="rounded border border-outline-variant bg-surface-container px-1.5 py-0.5 font-mono text-[9px] text-on-surface-variant">
+                              Palier {cand.tier} · {fmtFr(cand.required_gb)} Go
+                            </span>
+                          </div>
+                        </div>
+                        <div className="mt-1 text-[10px] font-medium text-success">
+                          Laisse {fmtFr(cand.remaining_for_workers_gb)} Go {cand.ref_kind} aux agents ({cand.max_worker_label})
+                        </div>
+                        <p className="mt-0.5 text-[10px] leading-snug text-on-surface-variant">
+                          {cand.summary}
+                        </p>
+                        {!cand.fits_memory && (
+                          <div className="mt-1">
+                            <span className="rounded bg-error/15 px-1.5 py-0.5 font-mono text-[9px] text-error">
+                              Mémoire insuffisante
+                            </span>
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={activatingOrch || !(selectedOrchCandidate || onboarding.recommended_orchestrator?.id)}
+                  onClick={() =>
+                    handleActivateOrchestrator(
+                      selectedOrchCandidate || onboarding.recommended_orchestrator.id,
+                      selectedOrchMode,
+                    )
+                  }
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-2 text-xs font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-50"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  {activatingOrch
+                    ? 'Installation & activation en cours…'
+                    : `Activer ${selectedOrchCandidate || onboarding.recommended_orchestrator.id}`}
+                </button>
               </div>
-            )}
+            ) : chefHistory.length === 0 ? (
+              <div className="space-y-2.5 rounded-md bg-surface-container-low p-3 text-xs leading-relaxed text-on-surface-variant">
+                {needsChains && onboarding ? (
+                  <>
+                    <p>
+                      <strong className="text-on-surface">
+                        Orchestrateur prêt ({onboarding.configured_orchestrator}) !
+                      </strong>{' '}
+                      Aucune chaîne n&apos;est encore créée. Dites-moi ce que vous voulez faire et je vous proposerai les agents et la chaîne adaptés :
+                    </p>
+                    <div className="flex flex-col gap-1.5">
+                      {onboarding.starter_intents.map((intent) => (
+                        <button
+                          key={intent.label}
+                          type="button"
+                          onClick={() => sendChefMessage(intent.prompt)}
+                          className="rounded border border-outline-variant bg-surface-container px-2.5 py-1.5 text-left text-[11px] text-primary transition hover:border-primary"
+                        >
+                          <div className="font-medium">{intent.label}</div>
+                          <div className="text-[10px] text-on-surface-variant">{intent.pole}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <p>
+                      Demandez à l’Orchestrateur d’organiser vos{' '}
+                      <strong className="text-on-surface">chaînes d’agents</strong> et vos{' '}
+                      <strong className="text-on-surface">modèles</strong>.
+                    </p>
+                    <div className="flex flex-col gap-1.5">
+                      {CHEF_SUGGESTIONS.map((s) => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => sendChefMessage(s)}
+                          className="rounded border border-outline-variant bg-surface-container px-2.5 py-1.5 text-left text-[11px] text-primary transition hover:border-primary"
+                        >
+                          « {s} »
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            ) : null}
             {chefHistory.map((item) => (
               <div key={item.id} className="space-y-2">
                 <div className="flex flex-col items-end gap-1">
@@ -691,13 +871,20 @@ export const CockpitPage: React.FC = () => {
           >
             <input
               value={chatInput}
+              disabled={needsOrchestrator || activatingOrch}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder="Organiser la chaîne ou les modèles…"
-              className="flex-1 rounded-md border border-outline-variant bg-surface-container-lowest px-3 py-2 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-primary focus:outline-none"
+              placeholder={
+                needsOrchestrator
+                  ? "Validez d'abord l'IA de l'Orchestrateur ci-dessus…"
+                  : needsChains
+                    ? 'Que souhaitez-vous faire ? (code, support, mails…)'
+                    : 'Organiser la chaîne ou les modèles…'
+              }
+              className="flex-1 rounded-md border border-outline-variant bg-surface-container-lowest px-3 py-2 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-primary focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
             />
             <button
               type="submit"
-              disabled={sending || !chatInput.trim()}
+              disabled={needsOrchestrator || activatingOrch || sending || !chatInput.trim()}
               aria-label="Envoyer"
               className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-primary text-on-primary transition hover:bg-primary-container hover:text-white disabled:opacity-40"
             >
@@ -778,6 +965,20 @@ export const CockpitPage: React.FC = () => {
             </div>
 
             <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1">
+              {chains.length === 0 && (
+                <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-outline-variant bg-surface-container-low/60 p-6 text-center">
+                  <div className="text-xs font-semibold text-on-surface">
+                    {needsOrchestrator
+                      ? "Aucune IA ni chaîne d'agents configurée"
+                      : "Aucune chaîne d'agents créée pour le moment"}
+                  </div>
+                  <p className="max-w-md text-[11px] leading-relaxed text-on-surface-variant">
+                    {needsOrchestrator
+                      ? "L'analyse de votre machine est terminée. Validez l'IA Orchestrateur recommandée dans le panneau de gauche pour démarrer."
+                      : `Votre Orchestrateur (${onboarding?.configured_orchestrator || 'actif'}) est prêt : décrivez ce que vous voulez faire à gauche ou ouvrez le catalogue (+ Ajouter).`}
+                  </p>
+                </div>
+              )}
               {chains.map((chain) => {
                 const isDown = chain.status === 'down';
                 const isSelectedChain = chain.id === activeChainId;

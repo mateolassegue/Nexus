@@ -24,10 +24,15 @@ from fastapi.testclient import TestClient
 
 _tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 _tmp.close()
+_tmp_policy = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+_tmp_policy.close()
+os.unlink(_tmp_policy.name)
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp.name}"
+os.environ["RESOURCE_POLICY_PATH"] = _tmp_policy.name
 os.environ["COOKIE_SECURE"] = "false"
 os.environ["DEMO_MODE"] = "true"
 os.environ["SEED_DEMO_DATA"] = "true"
+os.environ["CLEAN_START"] = "false"
 os.environ["EMBEDDING_MODEL"] = "BAAI/bge-m3"
 os.environ["EMBEDDING_DIMENSION"] = "1024"
 os.environ["EMBEDDING_ENDPOINT"] = "http://127.0.0.1:9/v1"
@@ -397,3 +402,295 @@ def test_catalog_and_admin_crud(client):
     _login(client, "admin@tekhnica.local", "AdminTekhnica2026!")
     assert client.delete(f"/api/tenants/{t['id']}/users/{u['id']}").status_code == 204
     assert client.delete(f"/api/tenants/{t['id']}").status_code == 204
+
+
+def test_dynamic_two_environments_and_port_fallback(client):
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+
+    # 1. Lecture des 2 environnements dynamiques + compatibilité modèles + réseau
+    r = client.get("/api/cluster/resources")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["memory_env"]["mode"] == "auto"
+    assert data["storage_env"]["mode"] == "auto"
+    assert data["memory_env"]["ram_total_gb"] > 0
+    assert data["storage_env"]["disk_total_gb"] > 0
+    assert data["storage_env"]["counts"]["enterprise_templates"] >= 16
+    assert data["network"]["active_port"] > 0
+    assert len(data["model_compatibility"]) >= 5
+
+    # 2. Validation : mode manual sans plafond rejeté (400)
+    bad = client.put("/api/cluster/resources", json={"memory_mode": "manual"})
+    assert bad.status_code == 400
+
+    # 3. Passage en mode manuel pour Mémoire (6 Go) et Stockage (25 Go)
+    upd = client.put(
+        "/api/cluster/resources",
+        json={
+            "memory_mode": "manual",
+            "memory_manual_limit_gb": 6.0,
+            "storage_mode": "manual",
+            "storage_manual_limit_gb": 25.0,
+        },
+    )
+    assert upd.status_code == 200, upd.text
+    u_data = upd.json()
+    assert u_data["memory_env"]["mode"] == "manual"
+    assert u_data["memory_env"]["manual_limit_gb"] == 6.0
+    assert u_data["memory_env"]["effective_budget_gb"] <= 6.0
+    assert u_data["storage_env"]["mode"] == "manual"
+    assert u_data["storage_env"]["manual_limit_gb"] == 25.0
+    assert u_data["storage_env"]["effective_budget_gb"] <= 25.0
+
+    # Un modèle de 18.5 Go doit être marqué 'too_large' sous un plafond de 6 Go
+    moe = next(m for m in u_data["model_compatibility"] if m["id"] == "qwen3:30b-a3b")
+    assert moe["fits_memory_budget"] is False
+    assert moe["tier"] == "too_large"
+
+    # 4. Retour en mode auto dynamique
+    back = client.put(
+        "/api/cluster/resources",
+        json={"memory_mode": "auto", "storage_mode": "auto"},
+    )
+    assert back.status_code == 200
+    assert back.json()["memory_env"]["mode"] == "auto"
+    assert back.json()["storage_env"]["mode"] == "auto"
+
+    # 5. Test du sélecteur automatique de premier port libre dans nexus.py
+    import importlib.util
+    import socket
+    from pathlib import Path
+
+    nexus_py = Path(__file__).resolve().parents[2] / "nexus.py"
+    spec = importlib.util.spec_from_file_location("nexus_launcher", str(nexus_py))
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    # Occupe volontairement un port et vérifie la bascule sur le suivant
+    busy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    busy_sock.bind(("127.0.0.1", 0))
+    busy_sock.listen(1)
+    busy_port = busy_sock.getsockname()[1]
+
+    free_probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    free_probe.bind(("127.0.0.1", 0))
+    expected_free = free_probe.getsockname()[1]
+    free_probe.close()
+
+    try:
+        chosen = mod.select_first_free_port("127.0.0.1", [busy_port, expected_free])
+        assert chosen == expected_free
+    finally:
+        busy_sock.close()
+        try:
+            os.unlink(_tmp_policy.name)
+        except OSError:
+            pass
+
+
+def test_clean_start_and_guided_onboarding(client):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.database import Base
+    from app.models import AgentChain, Preset, User
+    from app.seed import seed_database
+
+    # 1. Vérifie que clean_start=True crée 0 chaîne et garde les utilisateurs + presets
+    mem_engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=mem_engine)
+    MemSession = sessionmaker(bind=mem_engine)
+    sdb = MemSession()
+    try:
+        seed_database(sdb, clean_start=True)
+        assert sdb.query(User).count() == 3
+        assert sdb.query(Preset).count() == 5
+        assert sdb.query(AgentChain).count() == 0
+    finally:
+        sdb.close()
+
+    # 2. Vérifie les routes d'onboarding (analyse -> proposition orchestrateur -> activation -> reset)
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+    onb = client.get("/api/cluster/onboarding")
+    assert onb.status_code == 200, onb.text
+    odata = onb.json()
+    assert odata["recommended_orchestrator"]["id"] in ("lfm3:1.7b", "qwen3.5:4b", "qwen3.5:9b-q4_K_M", "mistral-small:24b")
+    assert len(odata["orchestrator_candidates"]) >= 4
+    assert len(odata["starter_intents"]) >= 4
+
+    act = client.post("/api/cluster/onboarding/orchestrator", json={"model": "lfm3:1.7b", "mode": "auto"})
+    assert act.status_code == 200, act.text
+    assert act.json()["ok"] is True
+    assert act.json()["onboarding"]["configured_orchestrator"] == "lfm3:1.7b"
+    assert act.json()["onboarding"]["orchestrator_mode"] == "auto"
+
+    rst = client.delete("/api/cluster/onboarding/orchestrator")
+    assert rst.status_code == 200
+    assert rst.json()["ok"] is True
+    try:
+        os.unlink(_tmp_policy.name)
+    except OSError:
+        pass
+
+
+def test_perf_memory_boss_scoring_and_elastic_scaling():
+    from app.services.resource_manager import (
+        evaluate_elastic_boss_action,
+        score_orchestrator_candidates,
+        set_configured_orchestrator,
+    )
+
+    disk = {"remaining_gb": 200.0}
+
+    def _mem(eff: float, gpu: float = 0.0):
+        return {
+            "effective_budget_gb": eff,
+            "gpu_total_gb": gpu,
+            "gpu_free_gb": gpu,
+            "models_vram_gb": 0.0,
+            "is_unified_memory": False,
+        }
+
+    # 1. Sélection pure perf/mémoire selon la taille de la machine
+    rec_small = next(c["id"] for c in score_orchestrator_candidates(_mem(5.0), disk, set(), set()) if c["recommended"])
+    rec_mid = next(c["id"] for c in score_orchestrator_candidates(_mem(12.0, 12.0), disk, set(), set()) if c["recommended"])
+    rec_l4 = next(c["id"] for c in score_orchestrator_candidates(_mem(50.0, 22.5), disk, set(), set()) if c["recommended"])
+    rec_pro = next(c["id"] for c in score_orchestrator_candidates(_mem(80.0, 64.0), disk, set(), set()) if c["recommended"])
+    assert rec_small == "lfm3:1.7b"
+    assert rec_mid == "qwen3.5:4b"
+    assert rec_l4 == "qwen3.5:9b-q4_K_M"
+    assert rec_pro == "mistral-small:24b"
+
+    # 2. Indépendant de ce qui est déjà installé !
+    rec_l4_with_installed = next(
+        c["id"]
+        for c in score_orchestrator_candidates(_mem(50.0, 22.5), disk, {"lfm3:1.7b"}, set())
+        if c["recommended"]
+    )
+    assert rec_l4_with_installed == rec_l4
+
+    # 3. Boss Élastique : rétrogradation immédiate si un gros ouvrier (18.5 Go) a besoin du GPU 22.5 Go
+    set_configured_orchestrator("qwen3.5:9b-q4_K_M", mode="auto", nominal_model="qwen3.5:9b-q4_K_M")
+    res_l4 = {"memory_env": _mem(50.0, 22.5), "storage_env": disk}
+    down = evaluate_elastic_boss_action(res_l4, [], [], required_worker_gb=18.5)
+    assert down["action"] == "downgrade"
+    assert down["from_model"] == "qwen3.5:9b-q4_K_M"
+    assert down["to_model"] in ("qwen3.5:4b", "lfm3:1.7b")
+    assert down["freed_gb"] > 0
+
+    # 4. Hystérésis : après rétrogradation immédiate, pas de ping-pong avant 120s, mais OK avec force_upgrade
+    set_configured_orchestrator(down["to_model"], mode="auto", nominal_model="qwen3.5:9b-q4_K_M", scale_reason=down["reason"], scaled=True)
+    no_pingpong = evaluate_elastic_boss_action(res_l4, [], [], required_worker_gb=0.0, force_upgrade=False)
+    assert no_pingpong["action"] == "none"
+
+    up = evaluate_elastic_boss_action(res_l4, [], [], required_worker_gb=0.0, force_upgrade=True)
+    assert up["action"] == "upgrade"
+    assert up["to_model"] == "qwen3.5:9b-q4_K_M"
+
+    # Nettoyage
+    set_configured_orchestrator(None)
+    try:
+        os.unlink(_tmp_policy.name)
+    except OSError:
+        pass
+
+
+def test_multi_agent_intent_routing_and_vram_relay_helpers():
+    from app.models import AgentChain
+    from app.routers.inbound_api import _select_best_chain_for_prompt
+    from app.services.chain_runner import _is_active_boss, _next_agent_model
+    from app.services.resource_manager import set_configured_orchestrator
+
+    ch_code = AgentChain(
+        id="c-code",
+        tenant_id="t1",
+        name="Chaîne Code & Debug Local",
+        category="Développement & IT",
+        description="Génération, correction Python et audit code",
+        status="operational",
+        nodes=[{"id": "n1", "data": {"label": "Codeur Senior", "node_type": "agent", "role": "code python", "model": "qwen2.5-coder:14b"}}],
+        edges=[],
+    )
+    ch_rag = AgentChain(
+        id="c-rag",
+        tenant_id="t1",
+        name="Support Client RAG 24/7",
+        category="Support Client & SAV",
+        description="Réponses clients sourcées sur documents internes",
+        status="operational",
+        nodes=[{"id": "n2", "data": {"label": "Agent Support RAG", "node_type": "agent", "role": "ticket client", "model": "qwen3.5:4b"}}],
+        edges=[],
+    )
+    ch_erp = AgentChain(
+        id="c-erp",
+        tenant_id="t1",
+        name="Automatisation ERP Odoo & Mails",
+        category="Industrie, CAO & ERP",
+        description="Tri commandes fournisseurs et brouillons Odoo",
+        status="operational",
+        nodes=[{"id": "n3", "data": {"label": "Préparation Odoo", "node_type": "agent", "role": "erp odoo commandes", "model": "qwen3.5:4b"}}],
+        edges=[],
+    )
+
+    chains = [ch_code, ch_rag, ch_erp]
+    assert _select_best_chain_for_prompt(chains, "Corrige ce bug Python dans mon script").id == "c-code"
+    assert _select_best_chain_for_prompt(chains, "Réponds à ce ticket support client").id == "c-rag"
+    assert _select_best_chain_for_prompt(chains, "Prépare un brouillon de commande Odoo ERP").id == "c-erp"
+
+    # Vérifie le lookahead Relais VRAM + détection dynamique du Boss configuré
+    ordered = [
+        {"id": "a", "data": {"node_type": "agent", "model": "qwen2.5-coder:14b"}},
+        {"id": "b", "data": {"node_type": "agent", "model": "deepseek-r1:14b"}},
+        {"id": "c", "data": {"node_type": "output"}},
+    ]
+    assert _next_agent_model(ordered, 0, {}) == "deepseek-r1:14b"
+    assert _next_agent_model(ordered, 1, {}) == ""
+
+    set_configured_orchestrator("qwen3.5:9b-q4_K_M", mode="auto")
+    assert _is_active_boss("qwen3.5:9b-q4_K_M") is True
+    assert _is_active_boss("deepseek-r1:14b") is False
+    set_configured_orchestrator(None)
+    try:
+        os.unlink(_tmp_policy.name)
+    except OSError:
+        pass
+
+
+def test_ecosystem_10_tiers_and_10_agents(client):
+    from app.data.ecosystem_presets import detect_hardware_tier
+
+    # Vérifie le mapping sur la gamme complète (du Mini-PC 8 Go jusqu'à la station 10 000 €)
+    assert detect_hardware_tier(5.0, 0.0)["id"] == "T1"
+    assert detect_hardware_tier(9.0, 0.0)["id"] == "T2"
+    assert detect_hardware_tier(15.0, 8.0)["id"] == "T3"
+    assert detect_hardware_tier(20.0, 12.0)["id"] == "T4"
+    assert detect_hardware_tier(25.0, 16.0)["id"] == "T5"
+    assert detect_hardware_tier(50.0, 22.5)["id"] == "T6"
+    assert detect_hardware_tier(28.0, 0.0, is_unified_memory=True)["id"] == "T7"
+    assert detect_hardware_tier(50.0, 48.0)["id"] == "T8"
+    assert detect_hardware_tier(96.0, 0.0, is_unified_memory=True)["id"] == "T9"
+    assert detect_hardware_tier(180.0, 96.0)["id"] == "T10"
+
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+    eco_t1 = client.get("/api/catalog/ecosystem?tier=T1")
+    assert eco_t1.status_code == 200, eco_t1.text
+    d1 = eco_t1.json()
+    assert len(d1["hardware_tiers"]) == 10
+    assert d1["agents_count"] == 10
+    coder_t1 = next(a for a in d1["agents"] if a["key"] == "agent-coder")
+    assert coder_t1["recommended_model"] == "qwen2.5-coder:1.5b"
+
+    eco_t10 = client.get("/api/catalog/ecosystem?tier=T10").json()
+    coder_t10 = next(a for a in eco_t10["agents"] if a["key"] == "agent-coder")
+    legal_t10 = next(a for a in eco_t10["agents"] if a["key"] == "agent-legal")
+    assert coder_t10["recommended_model"] == "qwen2.5-coder:32b"
+    assert legal_t10["recommended_model"] == "llama3.3:70b"
+
+    # Déploiement 1-clic d'un agent adapté au palier T6 puis nettoyage
+    dep = client.post("/api/catalog/ecosystem/agents/agent-finance-json/deploy?tier=T6")
+    assert dep.status_code == 201, dep.text
+    dd = dep.json()
+    assert dd["tier"] == "T6"
+    assert dd["model"] == "qwen3.5:9b-q4_K_M"
+    assert "json_strict" in dd["skills"]
+    assert client.delete(f"/api/chains/{dd['id']}").status_code == 204

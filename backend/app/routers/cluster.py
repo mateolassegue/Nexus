@@ -7,15 +7,12 @@ Expose en temps réel :
 - `POST /api/cluster/models/unload` : décharge un modèle de la VRAM Ollama (`keep_alive=0`).
 """
 
-import ctypes
-import os
-import shutil
 import os
 import platform
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -23,8 +20,20 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import get_db
-from app.models import AgentChain, TelemetryEvent, User
+from app.models import AgentChain, Connector, TelemetryEvent, User
 from app.security import get_current_user, log_audit
+from app.services.resource_manager import (
+    build_onboarding_plan,
+    estimate_model_size_gb,
+    evaluate_elastic_boss_action,
+    evaluate_resources,
+    get_configured_orchestrator,
+    get_orchestrator_config,
+    read_nvidia_gpus,
+    read_system_ram,
+    save_resource_policy,
+    set_configured_orchestrator,
+)
 from app.services.vault_service import count_all_vault_files
 
 router = APIRouter(prefix="/api/cluster", tags=["Cluster GPU & Ollama"])
@@ -35,6 +44,20 @@ class ModelActionRequest(BaseModel):
     model: str = Field(..., min_length=1, max_length=160)
 
 
+class OrchestratorActivateRequest(BaseModel):
+    model: Optional[str] = Field(default=None, max_length=160)
+    mode: Literal["auto", "manual"] = "auto"
+
+
+class ResourcePolicyUpdate(BaseModel):
+    memory_mode: Optional[Literal["auto", "manual"]] = None
+    memory_manual_limit_gb: Optional[float] = Field(default=None, ge=1.0, le=2048.0)
+    memory_reserve_os_gb: Optional[float] = Field(default=None, ge=0.5, le=128.0)
+    storage_mode: Optional[Literal["auto", "manual"]] = None
+    storage_manual_limit_gb: Optional[float] = Field(default=None, ge=1.0, le=100000.0)
+    storage_reserve_os_gb: Optional[float] = Field(default=None, ge=0.5, le=1000.0)
+
+
 def _ollama_root_url() -> str:
     raw = (settings.embedding_endpoint or "http://127.0.0.1:11434/v1").strip().rstrip("/")
     if raw.endswith("/v1"):
@@ -43,85 +66,11 @@ def _ollama_root_url() -> str:
 
 
 def _read_system_ram() -> Dict[str, float]:
-    """Lit la RAM système réelle (Windows GlobalMemoryStatusEx / /proc/meminfo)."""
-    if os.name == "nt":
-        try:
-            class _MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-            stat = _MEMORYSTATUSEX()
-            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                total_gb = round(stat.ullTotalPhys / (1024 ** 3), 2)
-                avail_gb = round(stat.ullAvailPhys / (1024 ** 3), 2)
-                return {
-                    "total_gb": total_gb,
-                    "used_gb": round(max(0.0, total_gb - avail_gb), 2),
-                    "free_gb": avail_gb,
-                }
-        except Exception:
-            pass
-    try:
-        meminfo = {}
-        with open("/proc/meminfo", "r", encoding="utf-8") as f:
-            for line in f:
-                k, v = line.split(":", 1)
-                meminfo[k.strip()] = int(v.strip().split()[0])
-        total_gb = round(meminfo.get("MemTotal", 0) / (1024 ** 2), 2)
-        avail_gb = round(meminfo.get("MemAvailable", 0) / (1024 ** 2), 2)
-        return {"total_gb": total_gb, "used_gb": round(max(0.0, total_gb - avail_gb), 2), "free_gb": avail_gb}
-    except Exception:
-        return {"total_gb": 16.0, "used_gb": 0.0, "free_gb": 16.0}
+    return read_system_ram()
 
 
 def _read_nvidia_smi() -> List[Dict[str, Any]]:
-    """Lit les métriques réelles GPU via nvidia-smi (fallback propre si absent)."""
-    if not shutil.which("nvidia-smi"):
-        return []
-    cmd = [
-        "nvidia-smi",
-        "--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw,power.limit",
-        "--format=csv,noheader,nounits",
-    ]
-    try:
-        out = subprocess.check_output(cmd, text=True, timeout=3.0, stderr=subprocess.DEVNULL)
-    except Exception:
-        return []
-
-    gpus: List[Dict[str, Any]] = []
-    for line in out.strip().splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 7:
-            continue
-        try:
-            total_mib = float(parts[2])
-            used_mib = float(parts[3])
-            free_mib = float(parts[4])
-            power_draw = float(parts[7]) if len(parts) > 7 and parts[7] not in ("[N/A]", "N/A", "") else None
-            power_limit = float(parts[8]) if len(parts) > 8 and parts[8] not in ("[N/A]", "N/A", "") else None
-            gpus.append({
-                "index": int(parts[0]),
-                "name": parts[1],
-                "vram_total_gb": round(total_mib / 1024.0, 2),
-                "vram_used_gb": round(used_mib / 1024.0, 2),
-                "vram_free_gb": round(free_mib / 1024.0, 2),
-                "utilization_pct": int(float(parts[5])),
-                "temperature_c": int(float(parts[6])),
-                "power_w": round(power_draw, 1) if power_draw is not None else None,
-                "power_limit_w": round(power_limit, 1) if power_limit is not None else None,
-            })
-        except ValueError:
-            continue
-    return gpus
+    return read_nvidia_gpus()
 
 
 def _office_zone_and_role(name: str, capabilities: List[str], is_chef: bool) -> Dict[str, Any]:
@@ -166,7 +115,12 @@ CHEF_PREFERRED_PREFIX = "lfm3"
 
 
 def _resolve_chef_model_name(installed_raw: List[Dict[str, Any]]) -> Optional[str]:
-    """Désigne toujours le même modèle Chef fixe (ne change pas selon l'ordre de chargement)."""
+    """Désigne le modèle Orchestrateur choisi par l'utilisateur (None en clean_start tant que non choisi)."""
+    configured = get_configured_orchestrator()
+    if configured:
+        return configured
+    if settings.clean_start:
+        return None
     names = [m.get("name") for m in installed_raw if m.get("name")]
     if not names:
         return None
@@ -255,9 +209,9 @@ async def cluster_status(
         orphans = [
             rname
             for rname in running_map.keys()
-            if rname != chef_name and "lfm3" not in rname.lower() and rname not in assigned_models
+            if rname != chef_name and rname not in assigned_models
         ]
-        chef_missing = bool(chef_name and chef_name not in running_map)
+        chef_missing = bool(chef_name and chef_name in installed_names and chef_name not in running_map)
         if orphans or chef_missing:
             try:
                 async with httpx.AsyncClient(timeout=8.0, verify=False, trust_env=False) as client:
@@ -387,11 +341,22 @@ async def cluster_status(
 
     archive_files_count = count_all_vault_files()
     try:
-        nas_path = Path(settings.NAS_ROOT_PATH)
+        nas_path = Path(settings.nas_root_path)
         if nas_path.exists() and nas_path.is_dir():
             archive_files_count += sum(1 for p in nas_path.rglob("*") if p.is_file())
     except Exception:
         pass
+
+    resources_eval = evaluate_resources(db, gpus, ram, installed_raw, running_raw)
+    onboarding_plan = build_onboarding_plan(
+        db,
+        resources_eval,
+        ollama_online,
+        installed_raw,
+        running_raw,
+        tenant_id=user.tenant_id if user.role != "admin_plateforme" else None,
+    )
+    recommended_max_models = resources_eval["memory_env"]["recommended_max_models"]
 
     return {
         "ollama_online": ollama_online,
@@ -421,7 +386,354 @@ async def cluster_status(
         "missing_models": missing_models,
         "gpus": gpus,
         "models": models_out,
+        "network": resources_eval["network"],
+        "resources": resources_eval,
+        "onboarding": onboarding_plan,
     }
+
+
+async def _fetch_ollama_inventory() -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    ollama_base = _ollama_root_url()
+    installed_raw: List[Dict[str, Any]] = []
+    running_raw: List[Dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
+            r_tags = await client.get(f"{ollama_base}/api/tags")
+            r_ps = await client.get(f"{ollama_base}/api/ps")
+            if r_tags.status_code == 200:
+                installed_raw = r_tags.json().get("models", [])
+            if r_ps.status_code == 200:
+                running_raw = r_ps.json().get("models", [])
+    except Exception:
+        pass
+    return installed_raw, running_raw
+
+
+@router.get("/resources", summary="Scan dynamique des 2 environnements (Mémoire RAM/VRAM & Stockage IA/Presets)")
+async def get_cluster_resources(
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    gpus = _read_nvidia_smi()
+    ram = _read_system_ram()
+    installed_raw, running_raw = await _fetch_ollama_inventory()
+    return evaluate_resources(db, gpus, ram, installed_raw, running_raw)
+
+
+@router.put("/resources", summary="Configurer les plafonds auto (dynamique) ou manuels des 2 environnements")
+async def update_cluster_resources(
+    payload: ResourcePolicyUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.memory_mode == "manual" and payload.memory_manual_limit_gb is None:
+        raise HTTPException(status_code=400, detail="Veuillez indiquer un plafond manuel (en Go) pour la mémoire.")
+    if payload.storage_mode == "manual" and payload.storage_manual_limit_gb is None:
+        raise HTTPException(status_code=400, detail="Veuillez indiquer un quota manuel (en Go) pour le stockage.")
+
+    save_resource_policy(
+        memory_mode=payload.memory_mode,
+        memory_manual_limit_gb=payload.memory_manual_limit_gb,
+        memory_reserve_os_gb=payload.memory_reserve_os_gb,
+        storage_mode=payload.storage_mode,
+        storage_manual_limit_gb=payload.storage_manual_limit_gb,
+        storage_reserve_os_gb=payload.storage_reserve_os_gb,
+    )
+    log_audit(
+        db,
+        user.email,
+        "RESOURCE_POLICY_UPDATED",
+        "cluster",
+        "resources",
+        user.tenant_id,
+        detail=f"mem={payload.memory_mode or 'keep'}({payload.memory_manual_limit_gb}), disk={payload.storage_mode or 'keep'}({payload.storage_manual_limit_gb})",
+    )
+    gpus = _read_nvidia_smi()
+    ram = _read_system_ram()
+    installed_raw, running_raw = await _fetch_ollama_inventory()
+    return evaluate_resources(db, gpus, ram, installed_raw, running_raw)
+
+
+@router.get("/onboarding", summary="Analyse matérielle complète & proposition d'IA Orchestrateur")
+async def get_onboarding_status(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    gpus = _read_nvidia_smi()
+    ram = _read_system_ram()
+    ollama_base = _ollama_root_url()
+    ollama_online = False
+    installed_raw: List[Dict[str, Any]] = []
+    running_raw: List[Dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
+            r_tags = await client.get(f"{ollama_base}/api/tags")
+            r_ps = await client.get(f"{ollama_base}/api/ps")
+            if r_tags.status_code == 200:
+                ollama_online = True
+                installed_raw = r_tags.json().get("models", [])
+            if r_ps.status_code == 200:
+                running_raw = r_ps.json().get("models", [])
+    except Exception:
+        pass
+    resources_eval = evaluate_resources(db, gpus, ram, installed_raw, running_raw)
+    return build_onboarding_plan(
+        db,
+        resources_eval,
+        ollama_online,
+        installed_raw,
+        running_raw,
+        tenant_id=user.tenant_id if user.role != "admin_plateforme" else None,
+    )
+
+
+async def ensure_elastic_boss_fit(
+    db: Session,
+    required_worker_gb: float = 0.0,
+    force_upgrade: bool = False,
+    actor_email: str = "system",
+    tenant_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Applique la bascule élastique du Boss (rétrogradation immédiate ou remontée après hystérésis)."""
+    gpus = _read_nvidia_smi()
+    ram = _read_system_ram()
+    installed_raw, running_raw = await _fetch_ollama_inventory()
+    resources_eval = evaluate_resources(db, gpus, ram, installed_raw, running_raw)
+    decision = evaluate_elastic_boss_action(
+        resources_eval,
+        installed_raw,
+        running_raw,
+        required_worker_gb=required_worker_gb,
+        force_upgrade=force_upgrade,
+    )
+    if decision.get("action") not in ("downgrade", "upgrade"):
+        return decision
+
+    from_model = decision["from_model"]
+    to_model = decision["to_model"]
+    reason = decision["reason"]
+    ollama_base = _ollama_root_url()
+
+    try:
+        async with httpx.AsyncClient(timeout=300.0, trust_env=False) as client:
+            # 1. Décharge l'ancien Boss pour libérer la VRAM immédiatement
+            try:
+                await client.post(
+                    f"{ollama_base}/api/generate",
+                    json={"model": from_model, "prompt": "", "stream": False, "keep_alive": 0},
+                    timeout=15.0,
+                )
+            except Exception:
+                pass
+            # 2. Télécharge le nouveau palier Boss si absent
+            installed_names = {m.get("name") for m in installed_raw if m.get("name")}
+            if to_model not in installed_names and not any(n.startswith(f"{to_model}:") for n in installed_names):
+                r_pull = await client.post(f"{ollama_base}/api/pull", json={"name": to_model, "stream": False})
+                if r_pull.status_code != 200:
+                    return {"action": "none", "reason": f"pull_failed:{to_model}"}
+            # 3. Charge le nouveau Boss en mémoire permanente
+            r_load = await client.post(
+                f"{ollama_base}/api/generate",
+                json={"model": to_model, "prompt": "", "stream": False, "keep_alive": -1},
+                timeout=90.0,
+            )
+            if r_load.status_code != 200:
+                return {"action": "none", "reason": f"load_failed:{to_model}"}
+    except Exception:
+        return {"action": "none", "reason": "ollama_offline"}
+
+    cfg = get_orchestrator_config()
+    set_configured_orchestrator(
+        to_model,
+        mode="auto",
+        nominal_model=cfg.get("nominal_model") or from_model,
+        scale_reason=reason if decision["action"] == "downgrade" else None,
+        scaled=True,
+    )
+    log_audit(
+        db,
+        actor_email,
+        "ELASTIC_BOSS_SCALED",
+        "cluster",
+        to_model,
+        tenant_id,
+        detail=reason,
+    )
+    return decision
+
+
+@router.post("/onboarding/orchestrator", summary="Valider, installer si besoin et activer l'IA Orchestrateur (Auto Élastique ou Manuel)")
+async def activate_orchestrator(
+    payload: OrchestratorActivateRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    gpus = _read_nvidia_smi()
+    ram = _read_system_ram()
+    ollama_base = _ollama_root_url()
+    ollama_online = False
+    installed_raw: List[Dict[str, Any]] = []
+    running_raw: List[Dict[str, Any]] = []
+    pulled = False
+
+    try:
+        async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
+            r_tags = await client.get(f"{ollama_base}/api/tags")
+            r_ps = await client.get(f"{ollama_base}/api/ps")
+            if r_tags.status_code == 200:
+                ollama_online = True
+                installed_raw = r_tags.json().get("models", [])
+            if r_ps.status_code == 200:
+                running_raw = r_ps.json().get("models", [])
+    except Exception:
+        ollama_online = False
+
+    resources_eval = evaluate_resources(db, gpus, ram, installed_raw, running_raw)
+    pre_plan = build_onboarding_plan(
+        db,
+        resources_eval,
+        ollama_online,
+        installed_raw,
+        running_raw,
+        tenant_id=user.tenant_id if user.role != "admin_plateforme" else None,
+    )
+
+    model_name = (payload.model or "").strip() or pre_plan["recommended_orchestrator"]["id"]
+    prev_orch = get_configured_orchestrator()
+
+    if ollama_online:
+        try:
+            async with httpx.AsyncClient(timeout=300.0, trust_env=False) as client:
+                installed_names = {m.get("name") for m in installed_raw if m.get("name")}
+                already_installed = model_name in installed_names or any(
+                    n.startswith(f"{model_name}:") for n in installed_names
+                )
+                if not already_installed:
+                    r_pull = await client.post(
+                        f"{ollama_base}/api/pull",
+                        json={"name": model_name, "stream": False},
+                    )
+                    if r_pull.status_code != 200:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"Impossible de télécharger {model_name} via Ollama (HTTP {r_pull.status_code}).",
+                        )
+                    pulled = True
+
+                # Décharge l'ancien Orchestrateur si on change de modèle Boss
+                if prev_orch and prev_orch != model_name:
+                    try:
+                        await client.post(
+                            f"{ollama_base}/api/generate",
+                            json={"model": prev_orch, "prompt": "", "stream": False, "keep_alive": 0},
+                            timeout=10.0,
+                        )
+                    except Exception:
+                        pass
+
+                # Charge l'Orchestrateur choisi en mémoire permanente
+                r_load = await client.post(
+                    f"{ollama_base}/api/generate",
+                    json={"model": model_name, "prompt": "", "stream": False, "keep_alive": -1},
+                    timeout=90.0,
+                )
+                if r_load.status_code != 200:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Impossible de charger {model_name} en mémoire (HTTP {r_load.status_code}).",
+                    )
+
+                r_tags2 = await client.get(f"{ollama_base}/api/tags", timeout=3.0)
+                r_ps2 = await client.get(f"{ollama_base}/api/ps", timeout=3.0)
+                if r_tags2.status_code == 200:
+                    installed_raw = r_tags2.json().get("models", [])
+                if r_ps2.status_code == 200:
+                    running_raw = r_ps2.json().get("models", [])
+        except HTTPException:
+            raise
+        except Exception:
+            ollama_online = False
+
+    # Persiste l'Orchestrateur choisi (mode auto élastique ou manuel) & synchronise le connecteur Ollama
+    set_configured_orchestrator(model_name, mode=payload.mode, nominal_model=model_name)
+    avail = [m.get("name") for m in installed_raw if m.get("name")] or [model_name]
+    conn_q = db.query(Connector).filter(Connector.connector_type == "ollama")
+    if user.role != "admin_plateforme" and user.tenant_id:
+        conn_q = conn_q.filter(Connector.tenant_id == user.tenant_id)
+    for conn in conn_q.all():
+        conn.default_model = model_name
+        conn.available_models = avail
+        if ollama_online:
+            conn.status = "online"
+            conn.last_error = None
+    db.commit()
+
+    log_audit(
+        db,
+        user.email,
+        "ORCHESTRATOR_ACTIVATED",
+        "cluster",
+        model_name,
+        user.tenant_id,
+        detail=f"model={model_name}, mode={payload.mode}, pulled={pulled}, ollama_online={ollama_online}",
+    )
+
+    gpus = _read_nvidia_smi()
+    ram = _read_system_ram()
+    resources_eval = evaluate_resources(db, gpus, ram, installed_raw, running_raw)
+    plan = build_onboarding_plan(
+        db,
+        resources_eval,
+        ollama_online,
+        installed_raw,
+        running_raw,
+        tenant_id=user.tenant_id if user.role != "admin_plateforme" else None,
+    )
+    mode_label = "Boss Élastique (Auto)" if payload.mode == "auto" else "Manuel"
+    return {
+        "ok": True,
+        "model": model_name,
+        "mode": payload.mode,
+        "pulled": pulled,
+        "message": f"Orchestrateur {model_name} activé ({mode_label}).",
+        "onboarding": plan,
+    }
+
+
+@router.post("/onboarding/rebalance", summary="Réévaluer et rééquilibrer le Boss Élastique selon les modèles actifs")
+async def rebalance_elastic_boss(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    decision = await ensure_elastic_boss_fit(
+        db,
+        required_worker_gb=0.0,
+        force_upgrade=True,
+        actor_email=user.email,
+        tenant_id=user.tenant_id,
+    )
+    return {"ok": True, "decision": decision}
+
+
+@router.delete("/onboarding/orchestrator", summary="Réinitialiser le choix de l'IA Orchestrateur")
+async def reset_orchestrator(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    prev = get_configured_orchestrator()
+    if prev:
+        ollama_base = _ollama_root_url()
+        try:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                await client.post(
+                    f"{ollama_base}/api/generate",
+                    json={"model": prev, "prompt": "", "stream": False, "keep_alive": 0},
+                )
+        except Exception:
+            pass
+    set_configured_orchestrator(None)
+    log_audit(db, user.email, "ORCHESTRATOR_RESET", "cluster", prev or "none", user.tenant_id, detail="reset")
+    return {"ok": True, "message": "Orchestrateur réinitialisé."}
 
 
 @router.post("/models/load", summary="Charger réellement un modèle Ollama dans la VRAM GPU")
@@ -431,6 +743,15 @@ async def load_ollama_model(
     db: Session = Depends(get_db),
 ):
     ollama_base = _ollama_root_url()
+    # Boss Élastique : libère automatiquement de la VRAM en rétrogradant le Boss si cet ouvrier est trop lourd
+    worker_gb = estimate_model_size_gb(payload.model)
+    elastic_note = await ensure_elastic_boss_fit(
+        db,
+        required_worker_gb=worker_gb,
+        force_upgrade=False,
+        actor_email=user.email,
+        tenant_id=user.tenant_id,
+    )
     try:
         async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
             resp = await client.post(
@@ -450,7 +771,16 @@ async def load_ollama_model(
         raise HTTPException(status_code=503, detail=f"Ollama inaccessible : {type(exc).__name__}")
 
     log_audit(db, user.email, "MODEL_LOADED_VRAM", "cluster", payload.model, user.tenant_id, detail=f"Chargement VRAM {payload.model}")
-    return {"ok": True, "model": payload.model, "message": f"Modèle {payload.model} chargé en VRAM."}
+    return {
+        "ok": True,
+        "model": payload.model,
+        "elastic_boss": elastic_note,
+        "message": (
+            f"Modèle {payload.model} chargé en VRAM ({elastic_note['reason']})."
+            if elastic_note.get("action") == "downgrade"
+            else f"Modèle {payload.model} chargé en VRAM."
+        ),
+    }
 
 
 @router.post("/models/unload", summary="Décharger un modèle Ollama de la VRAM GPU")
@@ -493,6 +823,7 @@ async def unload_ollama_model(
 
 
 @router.post("/models/unload-idle", summary="Vider tous les modèles actifs sauf l'Orchestrateur permanent")
+@router.post("/unload-idle", include_in_schema=False)
 async def unload_idle_models(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),

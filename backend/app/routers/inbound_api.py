@@ -1,6 +1,7 @@
 """API entrante Nexus — Clés clients (nx_live_...) & passerelle OpenAI-compatible (/v1/*)."""
 
 import hashlib
+import json
 import re
 import secrets
 import time
@@ -14,6 +15,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from app.data.ecosystem_presets import ECOSYSTEM_AGENTS, get_ecosystem_agent, resolve_agent_for_tier
 from app.data.enterprise_library import ENTERPRISE_CHAIN_TEMPLATES, match_enterprise_template
 from app.database import get_db
 from app.models import AgentChain, Connector, InboundApiKey, Tenant, User
@@ -27,7 +29,69 @@ from app.security import (
 )
 from app.services.chain_runner import execute_chain_real
 from app.services.local_rag import search_tenant_documents
+from app.services.resource_manager import (
+    evaluate_resources,
+    get_configured_orchestrator,
+    read_nvidia_gpus,
+    read_system_ram,
+)
+from app.services.skill_guardrails import (
+    apply_skill_guardrails,
+    check_python_syntax,
+    extract_openai_tool_calls,
+    normalize_ollama_messages_for_tools,
+)
 from app.services.ws_manager import ws_manager
+
+
+def _select_best_chain_for_prompt(chains: List[AgentChain], prompt: str) -> Optional[AgentChain]:
+    """Route automatiquement la demande vers la chaîne multi-agents la plus pertinente."""
+    if not chains:
+        return None
+    if len(chains) == 1:
+        return chains[0]
+
+    low = prompt.lower()
+    matched_tpl = match_enterprise_template(prompt)
+    best_chain = chains[0]
+    best_score = -1
+
+    for ch in chains:
+        score = 0
+        haystack = " ".join([
+            ch.name or "",
+            ch.category or "",
+            ch.description or "",
+            " ".join(
+                f"{(n.get('data') or {}).get('label', '')} {(n.get('data') or {}).get('role', '')}"
+                for n in (ch.nodes or [])
+                if isinstance(n, dict)
+            ),
+        ]).lower()
+
+        # Correspondance directe avec le template métier détecté
+        if matched_tpl:
+            if (matched_tpl.get("name") or "").lower() in haystack:
+                score += 10
+            if (matched_tpl.get("pole") or "").lower() in haystack:
+                score += 6
+            for kw in matched_tpl.get("keywords", []):
+                if kw.lower() in haystack:
+                    score += 2
+
+        # Correspondance par mots significatifs du prompt (>= 4 lettres)
+        for tok in re.findall(r"[a-zàâäéèêëïîôöùûüç0-9]+", low):
+            if len(tok) >= 4 and tok in haystack:
+                score += 2
+
+        if ch.status == "operational":
+            score += 1
+
+        if score > best_score:
+            best_score = score
+            best_chain = ch
+
+    return best_chain
 
 router = APIRouter(tags=["API Entrante & Passerelle OpenAI"])
 
@@ -72,6 +136,11 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: Optional[int] = None
     max_completion_tokens: Optional[int] = None
     stream: Optional[bool] = False
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+    response_format: Optional[Dict[str, Any]] = None
+    nexus_tier: Optional[str] = None
+    nexus_model_override: Optional[str] = None
 
 
 class EmbeddingRequest(BaseModel):
@@ -278,6 +347,19 @@ def openai_list_models(
                 "status": ch.status,
             }
         )
+    for ag in ECOSYSTEM_AGENTS:
+        items.append(
+            {
+                "id": ag["key"],
+                "object": "model",
+                "created": now,
+                "owned_by": "nexus-ecosystem",
+                "name": ag["name"],
+                "pole": ag["pole"],
+                "skills": ag["skills"],
+                "status": "operational",
+            }
+        )
     return {"object": "list", "data": items}
 
 
@@ -331,14 +413,16 @@ def _is_small_talk(text: str) -> bool:
 
 
 async def _fast_chat_reply(prompt: str) -> tuple[str, str, int]:
-    """Fast-Path conversationnel (< 2 s) sur modèle léger Ollama, sans RAG ni chaîne lourde."""
-    model = "lfm3:1.7b"
+    """Fast-Path conversationnel (< 2 s) sur l'Orchestrateur (Boss) déjà chaud en VRAM."""
+    model = get_configured_orchestrator() or "lfm3:1.7b"
     try:
         async with httpx.AsyncClient(timeout=20.0, verify=False, trust_env=False) as client:
             resp = await client.post(
-                "http://127.0.0.1:11434/v1/chat/completions",
+                "http://127.0.0.1:11434/api/chat",
                 json={
                     "model": model,
+                    "stream": False,
+                    "think": False,
                     "messages": [
                         {
                             "role": "system",
@@ -346,16 +430,14 @@ async def _fast_chat_reply(prompt: str) -> tuple[str, str, int]:
                         },
                         {"role": "user", "content": prompt},
                     ],
-                    "temperature": 0.2,
-                    "max_tokens": 96,
-                    "reasoning_effort": "none",
+                    "options": {"temperature": 0.2, "num_predict": 96},
                 },
             )
             if resp.status_code == 200:
                 data = resp.json()
-                msg = (data.get("choices") or [{}])[0].get("message") or {}
-                content = (msg.get("content") or msg.get("reasoning") or "").strip()
-                tok = int((data.get("usage") or {}).get("total_tokens") or 24)
+                msg = data.get("message") or {}
+                content = (msg.get("content") or msg.get("thinking") or "").strip()
+                tok = int(data.get("eval_count") or 24)
                 if content:
                     return content, model, tok
     except Exception:
@@ -372,17 +454,313 @@ async def openai_chat_completions(
     key_obj = _authenticate_inbound_key(authorization, db)
     t0 = time.perf_counter()
 
-    # Extrait le dernier message utilisateur comme prompt (compatible string ET tableau multimodal VS Code/OpenAI)
+    # Extrait les messages complets (y compris `tool_calls` et `role: "tool"` pour VS Code / Cline / n8n)
+    raw_messages = [m.model_dump(exclude_none=True) for m in payload.messages]
     normalized_msgs = [
         {"role": m.role, "content": _extract_text_content(m.content)}
         for m in payload.messages
     ]
     user_msgs = [m["content"] for m in normalized_msgs if m["role"] == "user" and m["content"].strip()]
     prompt = user_msgs[-1] if user_msgs else (normalized_msgs[-1]["content"] if normalized_msgs else "")
-    if not prompt.strip():
+    if not prompt.strip() and not any(m.get("role") == "tool" for m in raw_messages):
         raise HTTPException(status_code=400, detail="Aucun message utilisateur fourni.")
 
     eff_max_tokens = payload.max_completion_tokens or payload.max_tokens or 1024
+    has_tools = bool(payload.tools)
+
+    # --- MODE 1 : APPEL D'OUTILS OPENAI (VS Code / Continue / Cline / Cursor / n8n / Agents Outils) ---
+    if has_tools:
+        tool_names = {
+            str((t.get("function") or {}).get("name") or "").strip()
+            for t in (payload.tools or [])
+            if isinstance(t, dict)
+        }
+        tool_names.discard("")
+
+        # Résout le modèle cible (override > modèle explicite > agent écosystème > Boss actif)
+        req_m = (payload.model or "").strip()
+        eco_agent = get_ecosystem_agent(req_m) if req_m else None
+        if payload.nexus_model_override:
+            used_model = payload.nexus_model_override.strip()
+        elif req_m and ":" in req_m:
+            used_model = req_m
+        elif eco_agent:
+            tier_id = (payload.nexus_tier or "").strip().upper()
+            if not tier_id:
+                res_eval = evaluate_resources(db, read_nvidia_gpus(), read_system_ram(), [], [])
+                tier_id = res_eval["hardware_tier"]["id"]
+            used_model = resolve_agent_for_tier(eco_agent, tier_id)["recommended_model"]
+        else:
+            used_model = get_configured_orchestrator() or "qwen3.5:9b-q4_K_M"
+
+        ollama_msgs = normalize_ollama_messages_for_tools(raw_messages)
+        if not any(m.get("role") == "system" for m in ollama_msgs):
+            tool_sys = (
+                eco_agent["system_prompt"]
+                if eco_agent
+                else (
+                    "Tu es Nexus, un assistant ingénieur IA local compatible VS Code et outils externes. "
+                    "Quand un outil fourni peut lire, chercher, modifier ou tester, appelle-le avec des arguments JSON exacts. "
+                    "Dès que tu disposes des résultats d'outils suffisants, réponds de façon claire, précise et concise en français."
+                )
+            )
+            ollama_msgs = [{"role": "system", "content": tool_sys}] + ollama_msgs
+
+        # Fallback automatique si le modèle demandé n'est pas installé dans Ollama
+        async with httpx.AsyncClient(timeout=180.0, verify=False, trust_env=False) as client:
+            try:
+                r_tags = await client.get("http://127.0.0.1:11434/api/tags", timeout=3.0)
+                if r_tags.status_code == 200:
+                    avail = [
+                        m.get("name", "")
+                        for m in r_tags.json().get("models", [])
+                        if m.get("name") and "embed" not in m.get("name", "").lower()
+                    ]
+                    if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
+                        boss = get_configured_orchestrator()
+                        used_model = boss if (boss and boss in avail) else avail[0]
+            except Exception:
+                pass
+
+            ollama_req: Dict[str, Any] = {
+                "model": used_model,
+                "messages": ollama_msgs,
+                "tools": payload.tools,
+                "stream": False,
+                "think": False,
+                "options": {
+                    "temperature": payload.temperature if payload.temperature is not None else 0.1,
+                    "num_predict": eff_max_tokens,
+                },
+            }
+
+            if payload.stream:
+                # Streaming SSE OpenAI-compatible (émet content ou tool_calls deltas puis [DONE])
+                r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+                if r.status_code != 200:
+                    raise HTTPException(status_code=502, detail=f"Ollama tool-call HTTP {r.status_code}: {r.text[:160]}")
+                data = r.json()
+                msg_obj = data.get("message") or {}
+                tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
+                reply_txt = (msg_obj.get("content") or "").strip()
+                cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+                created = int(time.time())
+
+                async def _tool_sse():
+                    if tool_calls:
+                        delta_tcs = [
+                            {
+                                "index": i,
+                                "id": tc["id"],
+                                "type": "function",
+                                "function": tc["function"],
+                            }
+                            for i, tc in enumerate(tool_calls)
+                        ]
+                        chunk = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": used_model,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": delta_tcs}, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                        fin = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": used_model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                        }
+                        yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
+                    else:
+                        chunk = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": used_model,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply_txt}, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                        fin = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": used_model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        }
+                        yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(_tool_sse(), media_type="text/event-stream")
+
+            r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+            if r.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"Ollama tool-call HTTP {r.status_code}: {r.text[:160]}")
+            data = r.json()
+
+        msg_obj = data.get("message") or {}
+        tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
+        reply_txt = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+        tok_in = int(data.get("prompt_eval_count") or 0)
+        tok_out = int(data.get("eval_count") or max(1, len(reply_txt) // 4))
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+
+        out_msg: Dict[str, Any] = {"role": "assistant", "content": None if tool_calls else reply_txt}
+        if tool_calls:
+            out_msg["tool_calls"] = tool_calls
+
+        log_audit(
+            db,
+            f"api:{key_obj.label}",
+            "INBOUND_TOOL_CALL",
+            "tool_calling",
+            used_model,
+            key_obj.tenant_id,
+            status_code=200,
+            latency_ms=latency_ms,
+            detail=f"tools={len(tool_names)}, calls={len(tool_calls)}",
+        )
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": used_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": out_msg,
+                    "finish_reason": "tool_calls" if tool_calls else "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": tok_in,
+                "completion_tokens": tok_out,
+                "total_tokens": tok_in + tok_out,
+            },
+        }
+
+    # --- MODE 2 : AGENT SPÉCIALISÉ DE LA BIBLIOTHÈQUE ÉCOSYSTÈME (`model: "agent-..."`) ---
+    req_model_clean = (payload.model or "").strip()
+    eco_agent_direct = get_ecosystem_agent(req_model_clean) if req_model_clean else None
+    if eco_agent_direct is not None:
+        tier_id = (payload.nexus_tier or "").strip().upper()
+        if not tier_id:
+            res_eval = evaluate_resources(db, read_nvidia_gpus(), read_system_ram(), [], [])
+            tier_id = res_eval["hardware_tier"]["id"]
+        resolved_ag = resolve_agent_for_tier(eco_agent_direct, tier_id)
+        used_model = (payload.nexus_model_override or resolved_ag["recommended_model"]).strip()
+
+        # Enrichit automatiquement via RAG réel si l'agent utilise `use_rag` et qu'aucun extrait n'est déjà injecté
+        rag_ctx = ""
+        tenant = db.query(Tenant).filter(Tenant.id == key_obj.tenant_id).first()
+        if resolved_ag["use_rag"] and tenant and "source :" not in prompt.lower() and "sources officielles" not in prompt.lower():
+            try:
+                rag_res = await search_tenant_documents(tenant, prompt, top_k=3)
+                hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.55]
+                if hits:
+                    rag_ctx = "\n\n".join(f"[Source : {h['source']}]\n{h['text']}" for h in hits)
+            except Exception:
+                pass
+
+        sys_p = resolved_ag["system_prompt"]
+        if rag_ctx:
+            sys_p += f"\n\nExtraits sources internes :\n{rag_ctx}"
+
+        ollama_msgs = [{"role": "system", "content": sys_p}] + [
+            {"role": m["role"], "content": m["content"]}
+            for m in normalized_msgs
+            if m["role"] in ("user", "assistant") and m["content"]
+        ]
+
+        async with httpx.AsyncClient(timeout=240.0, verify=False, trust_env=False) as client:
+            r_tags = await client.get("http://127.0.0.1:11434/api/tags", timeout=3.0)
+            avail = [
+                m.get("name", "")
+                for m in (r_tags.json().get("models", []) if r_tags.status_code == 200 else [])
+                if m.get("name") and "embed" not in m.get("name", "").lower()
+            ]
+            if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
+                boss = get_configured_orchestrator()
+                used_model = boss if (boss and boss in avail) else avail[0]
+
+            chat_req: Dict[str, Any] = {
+                "model": used_model,
+                "stream": False,
+                "think": False,
+                "messages": ollama_msgs,
+                "options": {
+                    "temperature": resolved_ag["temperature"],
+                    "num_predict": eff_max_tokens,
+                },
+            }
+            if resolved_ag["expect_json"] or (payload.response_format and payload.response_format.get("type") == "json_object"):
+                chat_req["format"] = "json"
+
+            r = await client.post("http://127.0.0.1:11434/api/chat", json=chat_req)
+            if r.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"Ollama HTTP {r.status_code}")
+            data = r.json()
+            msg_obj = data.get("message") or {}
+            content = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+
+            # Auto-réparation AST Python 1-coup pour agent code
+            if "code_gen" in resolved_ag["skills"] and "agent-coder" == eco_agent_direct["key"]:
+                ast_ok, ast_err = check_python_syntax(content)
+                if not ast_ok and ast_err:
+                    rep = await client.post(
+                        "http://127.0.0.1:11434/api/chat",
+                        json={
+                            "model": used_model,
+                            "stream": False,
+                            "think": False,
+                            "messages": ollama_msgs + [
+                                {"role": "assistant", "content": content},
+                                {"role": "user", "content": f"Erreur de syntaxe ({ast_err}). Corrige et renvoie UNIQUEMENT un bloc ```python``` complet et valide."},
+                            ],
+                            "options": {"temperature": 0.0, "num_predict": eff_max_tokens},
+                        },
+                    )
+                    if rep.status_code == 200:
+                        fixed = ((rep.json().get("message") or {}).get("content") or "").strip()
+                        if fixed and check_python_syntax(fixed)[0]:
+                            content = fixed
+
+        # Garde-fous déterministes des skills (TVA finance, SKU ERP, JSON strict)
+        content = apply_skill_guardrails(content, resolved_ag["skills"], user_input=prompt, label=resolved_ag["name"])
+        tok_in = int(data.get("prompt_eval_count") or 0)
+        tok_out = int(data.get("eval_count") or max(1, len(content) // 4))
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+
+        log_audit(
+            db,
+            f"api:{key_obj.label}",
+            "INBOUND_AGENT_CALL",
+            "ecosystem_agent",
+            eco_agent_direct["key"],
+            key_obj.tenant_id,
+            status_code=200,
+            latency_ms=latency_ms,
+            detail=f"agent={eco_agent_direct['key']}, model={used_model}, tier={tier_id}",
+        )
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": f"{eco_agent_direct['key']}@{used_model}",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": tok_in,
+                "completion_tokens": tok_out,
+                "total_tokens": tok_in + tok_out,
+            },
+        }
 
     chains = (
         db.query(AgentChain)
@@ -477,10 +855,7 @@ async def openai_chat_completions(
                 target_chain = ch
                 break
     if target_chain is None and chains:
-        target_chain = next(
-            (ch for ch in chains if "rag" in ch.id.lower() or "rag" in (ch.category or "").lower()),
-            chains[0],
-        )
+        target_chain = _select_best_chain_for_prompt(chains, prompt)
 
     # Fast-Path : salutations / messages courts -> réponse directe en < 2 s sans RAG (sauf si stream=True)
     if _is_small_talk(prompt) and not payload.stream:
@@ -528,7 +903,7 @@ async def openai_chat_completions(
         except Exception:
             pass
 
-    # Si le client demande explicitement une chaîne Nexus existante via `model`, exécute cette chaîne
+    # Si le client demande explicitement une chaîne Nexus OU `model: "nexus"` (routage auto multi-agents)
     matched_chain: Optional[AgentChain] = None
     if payload.model:
         req_m = payload.model.strip().lower()
@@ -536,6 +911,10 @@ async def openai_chat_completions(
             if ch.id.lower() == req_m or ch.name.lower() == req_m:
                 matched_chain = ch
                 break
+        if matched_chain is None and req_m in ("nexus", "nexus-auto", "auto") and target_chain is not None and not payload.stream:
+            matched_chain = target_chain
+    elif target_chain is not None and not payload.stream:
+        matched_chain = target_chain
 
     if matched_chain is not None:
         enriched_prompt = (
@@ -545,7 +924,7 @@ async def openai_chat_completions(
             db=db,
             chain=matched_chain,
             user_input=enriched_prompt,
-            max_tokens=payload.max_tokens or 512,
+            max_tokens=eff_max_tokens,
         )
         content = result.get("final_output") or ""
         total_tokens = int(result.get("total_tokens") or 0)
@@ -568,7 +947,7 @@ async def openai_chat_completions(
         used_model = (
             payload.model.strip()
             if payload.model and ":" in payload.model
-            else "qwen3.5:4b"
+            else (get_configured_orchestrator() or "qwen3.5:4b")
         )
         ollama_messages = [{"role": "system", "content": sys_prompt}] + [
             {"role": m["role"], "content": m["content"]}
@@ -576,46 +955,79 @@ async def openai_chat_completions(
             if m["role"] in ("user", "assistant") and m["content"]
         ]
 
-        # Streaming SSE réel (requis par VS Code / Continue / Cline / Cursor)
+        # Streaming SSE réel compatible OpenAI (requis par VS Code / Continue / Cline / Cursor)
         if payload.stream:
+            cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+            created = int(time.time())
+
             async def _stream_sse():
-                async with httpx.AsyncClient(timeout=60.0, verify=False, trust_env=False) as client:
+                async with httpx.AsyncClient(timeout=120.0, verify=False, trust_env=False) as client:
                     async with client.stream(
                         "POST",
-                        "http://127.0.0.1:11434/v1/chat/completions",
+                        "http://127.0.0.1:11434/api/chat",
                         json={
                             "model": used_model,
                             "messages": ollama_messages,
-                            "temperature": payload.temperature if payload.temperature is not None else 0.2,
-                            "max_tokens": eff_max_tokens,
                             "stream": True,
-                            "reasoning_effort": "none",
+                            "think": False,
+                            "options": {
+                                "temperature": payload.temperature if payload.temperature is not None else 0.2,
+                                "num_predict": eff_max_tokens,
+                            },
                         },
                     ) as resp:
                         async for line in resp.aiter_lines():
-                            if line:
-                                yield f"{line}\n\n"
+                            if not line:
+                                continue
+                            try:
+                                ev = json.loads(line)
+                            except Exception:
+                                continue
+                            tok_txt = (ev.get("message") or {}).get("content") or ""
+                            done = bool(ev.get("done"))
+                            if tok_txt:
+                                chunk = {
+                                    "id": cid,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": used_model,
+                                    "choices": [{"index": 0, "delta": {"content": tok_txt}, "finish_reason": None}],
+                                }
+                                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                            if done:
+                                fin = {
+                                    "id": cid,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": used_model,
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                }
+                                yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
+                                yield "data: [DONE]\n\n"
             return StreamingResponse(_stream_sse(), media_type="text/event-stream")
 
         content = ""
         total_tokens = 0
         ok_status = True
-        async with httpx.AsyncClient(timeout=45.0, verify=False, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=90.0, verify=False, trust_env=False) as client:
             r = await client.post(
-                "http://127.0.0.1:11434/v1/chat/completions",
+                "http://127.0.0.1:11434/api/chat",
                 json={
                     "model": used_model,
                     "messages": ollama_messages,
-                    "temperature": payload.temperature if payload.temperature is not None else 0.2,
-                    "max_tokens": payload.max_tokens or 512,
-                    "reasoning_effort": "none",
+                    "stream": False,
+                    "think": False,
+                    "options": {
+                        "temperature": payload.temperature if payload.temperature is not None else 0.2,
+                        "num_predict": eff_max_tokens,
+                    },
                 },
             )
             if r.status_code == 200:
                 data = r.json()
-                msg_obj = (data.get("choices") or [{}])[0].get("message") or {}
-                content = (msg_obj.get("content") or msg_obj.get("reasoning") or "").strip()
-                total_tokens = int((data.get("usage") or {}).get("total_tokens") or 0)
+                msg_obj = data.get("message") or {}
+                content = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+                total_tokens = int(data.get("prompt_eval_count") or 0) + int(data.get("eval_count") or 0)
             else:
                 ok_status = False
                 content = f"Erreur modèle local (HTTP {r.status_code})."

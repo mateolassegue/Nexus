@@ -13,6 +13,7 @@ from app.database import Base, SessionLocal, engine
 from app.routers import archives, auth, catalog, chains, chef, cluster, connectors, inbound_api, rag, tenants
 from app.security import decode_token
 from app.seed import seed_database
+from app.services.resource_manager import get_configured_orchestrator, get_network_info
 from app.services.ws_manager import ws_manager
 
 settings = get_settings()
@@ -24,19 +25,22 @@ async def lifespan(_app: FastAPI):
     if settings.seed_demo_data:
         db = SessionLocal()
         try:
-            seed_database(db)
+            seed_database(db, clean_start=settings.clean_start)
         finally:
             db.close()
-    # Précharge l'Orchestrateur permanent (Poste de garde lfm3:1.7b) avec keep_alive=-1
-    try:
-        import httpx
-        async with httpx.AsyncClient(timeout=15.0, verify=False, trust_env=False) as client:
-            await client.post(
-                "http://127.0.0.1:11434/api/generate",
-                json={"model": "lfm3:1.7b", "prompt": "", "keep_alive": -1},
-            )
-    except Exception:
-        pass
+    # Précharge uniquement si un Orchestrateur a déjà été choisi (ou en mode démo historique)
+    configured_orch = get_configured_orchestrator()
+    preload_model = configured_orch or (None if settings.clean_start else "lfm3:1.7b")
+    if preload_model:
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=15.0, verify=False, trust_env=False) as client:
+                await client.post(
+                    "http://127.0.0.1:11434/api/generate",
+                    json={"model": preload_model, "prompt": "", "keep_alive": -1},
+                )
+        except Exception:
+            pass
     yield
 
 
@@ -86,12 +90,18 @@ app.include_router(archives.router)
 
 @app.get("/api/health", tags=["Système"], summary="Vérification de disponibilité de l'API")
 def health():
+    net = get_network_info()
     return {
         "status": "ok",
         "service": settings.app_name,
         "demo_mode": settings.demo_mode,
         "embedding_model": settings.embedding_model,
         "offline_ready": True,
+        "network": {
+            "lan_ip": net["lan_ip"],
+            "active_port": net["active_port"],
+            "access_url": net["access_url"],
+        },
     }
 
 

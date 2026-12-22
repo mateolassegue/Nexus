@@ -5,6 +5,8 @@ import {
   Bot,
   Check,
   Copy,
+  Cpu,
+  Globe,
   HardDrive,
   KeyRound,
   Palette,
@@ -18,7 +20,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, withTenantParam } from '../lib/api';
 import { useAuth } from '../lib/auth';
-import { ClusterStatus, Connector } from '../types';
+import { ClusterOnboarding, ClusterResources, ClusterStatus, Connector } from '../types';
 
 interface RagStatusInfo {
   embedding_model?: string;
@@ -164,6 +166,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [agentPrompt, setAgentPrompt] = useState('');
   const [agentBusy, setAgentBusy] = useState(false);
   const [agentMsg, setAgentMsg] = useState<string | null>(null);
+  const [resources, setResources] = useState<ClusterResources | null>(null);
+  const [onboarding, setOnboarding] = useState<ClusterOnboarding | null>(null);
+  const [bossModelInput, setBossModelInput] = useState('');
+  const [bossModeInput, setBossModeInput] = useState<'auto' | 'manual'>('auto');
+  const [bossCustomModel, setBossCustomModel] = useState('');
+  const [bossBusy, setBossBusy] = useState(false);
+  const [bossMsg, setBossMsg] = useState<string | null>(null);
+  const [memModeInput, setMemModeInput] = useState<'auto' | 'manual'>('auto');
+  const [memLimitInput, setMemLimitInput] = useState('16');
+  const [diskModeInput, setDiskModeInput] = useState<'auto' | 'manual'>('auto');
+  const [diskLimitInput, setDiskLimitInput] = useState('50');
+  const [policyDirty, setPolicyDirty] = useState(false);
   const apiChatEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -190,7 +204,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const fetchApiAndStorage = async () => {
     try {
-      const [conns, rag, keys, chains] = await Promise.all([
+      const [conns, rag, keys, chains, resData, onbData] = await Promise.all([
         apiFetch<Connector[]>(withTenantParam('/api/connectors', isAdmin ? activeTenantId : null)).catch(
           () => [],
         ),
@@ -203,11 +217,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         apiFetch<ChainSummary[]>(
           withTenantParam('/api/chains', isAdmin ? activeTenantId : null),
         ).catch(() => []),
+        apiFetch<ClusterResources>('/api/cluster/resources').catch(() => null),
+        apiFetch<ClusterOnboarding>('/api/cluster/onboarding').catch(() => null),
       ]);
       setConnectors(conns);
       setRagStatus(rag);
       setInboundKeys(keys);
       setChainsList(chains);
+      if (onbData) {
+        setOnboarding(onbData);
+        setBossModelInput((prev) => prev || onbData.configured_orchestrator || onbData.recommended_orchestrator?.id || '');
+        if (!bossBusy) {
+          setBossModeInput(onbData.orchestrator_mode || 'auto');
+        }
+      }
+      if (resData) {
+        setResources(resData);
+        if (!policyDirty) {
+          setMemModeInput(resData.memory_env.mode);
+          setMemLimitInput(
+            String(
+              resData.memory_env.manual_limit_gb ??
+                Math.max(4, Math.round(resData.memory_env.dynamic_max_gb)),
+            ),
+          );
+          setDiskModeInput(resData.storage_env.mode);
+          setDiskLimitInput(
+            String(
+              resData.storage_env.manual_limit_gb ??
+                Math.max(10, Math.round(resData.storage_env.dynamic_max_gb)),
+            ),
+          );
+        }
+      }
     } catch {
       // keep previous state on transient error
     }
@@ -322,15 +364,116 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
   };
 
+  const handleChangeBossModel = async (targetModel: string, mode: 'auto' | 'manual' = bossModeInput) => {
+    const model = targetModel.trim();
+    if ((!model && mode === 'manual') || bossBusy) return;
+    setBossBusy(true);
+    setBossMsg(null);
+    try {
+      const res = await apiFetch<{ message?: string; onboarding?: ClusterOnboarding }>(
+        '/api/cluster/onboarding/orchestrator',
+        {
+          method: 'POST',
+          body: JSON.stringify({ model: model || null, mode }),
+        },
+      );
+      if (res.onboarding) {
+        setOnboarding(res.onboarding);
+        setBossModelInput(res.onboarding.configured_orchestrator || model);
+      }
+      setBossCustomModel('');
+      setBossMsg(res.message || `Orchestrateur mis à jour (${mode === 'auto' ? 'Boss Élastique' : 'Manuel'}).`);
+      onClusterRefresh();
+    } catch (err) {
+      setBossMsg(err instanceof Error ? err.message : "Impossible de changer le modèle de l'Orchestrateur.");
+    } finally {
+      setBossBusy(false);
+    }
+  };
+
+  const handleRebalanceBoss = async () => {
+    if (bossBusy) return;
+    setBossBusy(true);
+    setBossMsg(null);
+    try {
+      const res = await apiFetch<{ decision?: { action?: string; reason?: string } }>(
+        '/api/cluster/onboarding/rebalance',
+        { method: 'POST' },
+      );
+      await fetchApiAndStorage();
+      onClusterRefresh();
+      setBossMsg(
+        res.decision?.action && res.decision.action !== 'none'
+          ? res.decision.reason || 'Boss Élastique rééquilibré.'
+          : 'Le Boss est déjà au palier optimal pour la charge actuelle.',
+      );
+    } catch (err) {
+      setBossMsg(err instanceof Error ? err.message : 'Erreur lors du rééquilibrage.');
+    } finally {
+      setBossBusy(false);
+    }
+  };
+
+  const handleResetBossModel = async () => {
+    if (bossBusy) return;
+    setBossBusy(true);
+    setBossMsg(null);
+    try {
+      await apiFetch('/api/cluster/onboarding/orchestrator', { method: 'DELETE' });
+      setBossModelInput('');
+      setBossMsg("Orchestrateur désactivé (aucune IA active).");
+      await fetchApiAndStorage();
+      onClusterRefresh();
+    } catch (err) {
+      setBossMsg(err instanceof Error ? err.message : "Impossible de réinitialiser l'Orchestrateur.");
+    } finally {
+      setBossBusy(false);
+    }
+  };
+
   const handleUnloadIdle = async () => {
     setStorageBusy('unload');
     setStorageMsg(null);
     try {
-      const res = await apiFetch<{ message?: string }>('/api/cluster/unload-idle', { method: 'POST' });
+      const res = await apiFetch<{ message?: string }>('/api/cluster/models/unload-idle', { method: 'POST' });
       setStorageMsg(res.message || 'Modèles inactifs déchargés de la mémoire.');
+      await fetchApiAndStorage();
       onClusterRefresh();
     } catch {
       setStorageMsg('Impossible de libérer la mémoire pour le moment.');
+    } finally {
+      setStorageBusy(null);
+    }
+  };
+
+  const handleSaveResourcePolicy = async (target: 'memory' | 'storage') => {
+    setStorageBusy(target);
+    setStorageMsg(null);
+    try {
+      const body =
+        target === 'memory'
+          ? {
+              memory_mode: memModeInput,
+              memory_manual_limit_gb: memModeInput === 'manual' ? Number(memLimitInput) : null,
+            }
+          : {
+              storage_mode: diskModeInput,
+              storage_manual_limit_gb: diskModeInput === 'manual' ? Number(diskLimitInput) : null,
+            };
+      const updated = await apiFetch<ClusterResources>('/api/cluster/resources', {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      });
+      setResources(updated);
+      setPolicyDirty(false);
+      setStorageMsg(
+        target === 'memory'
+          ? `Environnement Mémoire mis à jour (${updated.memory_env.mode === 'auto' ? 'Auto dynamique' : `Manuel ${fmtFr(updated.memory_env.effective_budget_gb)} Go`}).`
+          : `Environnement Stockage mis à jour (${updated.storage_env.mode === 'auto' ? 'Auto dynamique' : `Manuel ${fmtFr(updated.storage_env.effective_budget_gb)} Go`}).`,
+      );
+      onClusterRefresh();
+    } catch (err) {
+      setStorageMsg(err instanceof Error ? err.message : 'Erreur lors de la sauvegarde de la politique.');
     } finally {
       setStorageBusy(null);
     }
@@ -461,8 +604,297 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {/* Panneau actif */}
           <div className="flex-1 overflow-y-auto p-5">
-            {/* ONGLET 1 : GÉNÉRAL */}
-            {tab === 'general' && <div className="space-y-5" />}
+            {/* ONGLET 1 : GÉNÉRAL (SERVEUR AUTO-DÉPLOYÉ & RÉSEAU) */}
+            {tab === 'general' && (
+              <div className="space-y-4">
+                <div>
+                  <h3 className="font-headline text-sm font-bold">Serveur web &amp; réseau local</h3>
+                  <p className="text-xs text-on-surface-variant">
+                    Nexus détecte automatiquement l&apos;IP de l&apos;appareil et sélectionne le premier port libre.
+                  </p>
+                </div>
+
+                {(() => {
+                  const net = resources?.network || cluster?.network;
+                  return (
+                    <div className="rounded-lg border border-outline-variant bg-surface-container-low p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Globe className="h-4 w-4 text-primary" />
+                          <span className="text-xs font-semibold">Accès réseau de l&apos;appareil</span>
+                        </div>
+                        <span className="rounded-full border border-success/30 bg-success/10 px-2 py-0.5 font-mono text-[10px] text-success">
+                          Port {net?.active_port ?? '8000'} actif
+                        </span>
+                      </div>
+
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <div className="flex items-center justify-between gap-2 rounded border border-outline-variant/60 bg-surface-container-lowest px-3 py-2">
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-wider text-on-surface-variant">
+                              Adresse IP de l&apos;appareil
+                            </div>
+                            <div className="truncate font-mono text-xs font-semibold text-on-surface">
+                              {net?.access_url || window.location.origin}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => copyText('lan-url', net?.access_url || window.location.origin)}
+                            title="Copier l'URL réseau"
+                            className="shrink-0 rounded p-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface"
+                          >
+                            {copiedId === 'lan-url' ? (
+                              <Check className="h-3.5 w-3.5 text-success" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="rounded border border-outline-variant/60 bg-surface-container-lowest px-3 py-2">
+                          <div className="text-[10px] uppercase tracking-wider text-on-surface-variant">
+                            Accès local &amp; hôte
+                          </div>
+                          <div className="truncate font-mono text-xs text-on-surface">
+                            {net?.local_url || 'http://127.0.0.1:8000'} · {net?.hostname || 'local'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {net?.port_candidates && net.port_candidates.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] font-medium text-on-surface-variant">
+                            Ordre de bascule automatique des ports ({net.port_fallback_used ? 'port de secours sélectionné' : 'port principal libre'}) :
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {net.port_candidates.map((p) => (
+                              <span
+                                key={p}
+                                className={`rounded border px-2 py-0.5 font-mono text-[10px] ${
+                                  p === net.active_port
+                                    ? 'border-primary bg-primary/15 font-semibold text-primary'
+                                    : 'border-outline-variant/60 bg-surface-container-lowest text-on-surface-variant'
+                                }`}
+                              >
+                                :{p}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Modèle de l'Orchestrateur (Boss) — Perf/Mémoire + Boss Élastique */}
+                <div className="rounded-lg border border-outline-variant bg-surface-container-low p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Bot className="h-4 w-4 text-primary" />
+                      <div>
+                        <div className="text-xs font-semibold">Modèle de l&apos;Orchestrateur (Boss)</div>
+                        <div className="text-[10px] text-on-surface-variant">
+                          Classé par performance &amp; place laissée aux autres modèles (indépendant de ce qui est installé)
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {onboarding?.elastic_active && (
+                        <span className="rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 font-mono text-[10px] text-primary">
+                          Boss Élastique
+                        </span>
+                      )}
+                      <span
+                        className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                          onboarding?.configured_orchestrator
+                            ? 'border-success/30 bg-success/10 text-success'
+                            : 'border-outline-variant bg-surface-container text-on-surface-variant'
+                        }`}
+                      >
+                        {onboarding?.configured_orchestrator || 'Non activé'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {onboarding?.scale_reason && (
+                    <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-300">
+                      {onboarding.scale_reason}
+                    </div>
+                  )}
+
+                  {bossMsg && (
+                    <div className="rounded-md border border-primary/30 bg-primary/10 px-3 py-1.5 text-xs text-primary">
+                      {bossMsg}
+                    </div>
+                  )}
+
+                  {onboarding && (
+                    <div className="space-y-2.5">
+                      {/* Sélecteur Mode Auto (Boss Élastique) vs Manuel (Fixe) */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-outline-variant/60 bg-surface-container-lowest p-2">
+                        <div className="inline-flex rounded-md border border-outline-variant bg-surface-container-low p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBossModeInput('auto');
+                              setBossModelInput(onboarding.recommended_orchestrator.id);
+                            }}
+                            className={`rounded px-2.5 py-1 font-medium transition ${
+                              bossModeInput === 'auto'
+                                ? 'bg-primary text-on-primary'
+                                : 'text-on-surface-variant hover:text-on-surface'
+                            }`}
+                          >
+                            Auto (Boss Élastique)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setBossModeInput('manual')}
+                            className={`rounded px-2.5 py-1 font-medium transition ${
+                              bossModeInput === 'manual'
+                                ? 'bg-primary text-on-primary'
+                                : 'text-on-surface-variant hover:text-on-surface'
+                            }`}
+                          >
+                            Manuel (Fixe)
+                          </button>
+                        </div>
+                        <span className="text-[10px] text-on-surface-variant">
+                          {bossModeInput === 'auto'
+                            ? 'Rétrograde automatiquement si un ouvrier lourd a besoin de VRAM'
+                            : 'Garde ce modèle de Boss fixe en mémoire'}
+                        </span>
+                      </div>
+
+                      <div className="grid gap-1.5 sm:grid-cols-2">
+                        {onboarding.orchestrator_candidates.map((cand) => {
+                          const selected = bossModelInput === cand.id;
+                          const isCurrent = onboarding.configured_orchestrator === cand.id;
+                          const disabled = !cand.fits_memory || !cand.fits_storage;
+                          return (
+                            <button
+                              key={cand.id}
+                              type="button"
+                              disabled={disabled || bossBusy}
+                              onClick={() => setBossModelInput(cand.id)}
+                              className={`rounded-md border p-2.5 text-left transition ${
+                                selected
+                                  ? 'border-primary bg-primary/15'
+                                  : 'border-outline-variant bg-surface-container-lowest hover:border-primary/60'
+                              } disabled:cursor-not-allowed disabled:opacity-45`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="truncate font-mono text-[11px] font-semibold text-on-surface">
+                                  {cand.id}
+                                </span>
+                                <span className="shrink-0 font-mono text-[9px] text-on-surface-variant">
+                                  Palier {cand.tier} · {fmtFr(cand.required_gb)} Go
+                                </span>
+                              </div>
+                              <div className="mt-1 text-[10px] font-medium text-success">
+                                Laisse {fmtFr(cand.remaining_for_workers_gb)} Go {cand.ref_kind} ({cand.max_worker_label})
+                              </div>
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {isCurrent && (
+                                  <span className="rounded bg-success/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-success">
+                                    Actif
+                                  </span>
+                                )}
+                                {cand.recommended && (
+                                  <span className="rounded bg-primary/20 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-primary">
+                                    Recommandé ({cand.recommendation_score}/100)
+                                  </span>
+                                )}
+                                <span className="rounded bg-surface-container px-1.5 py-0.5 font-mono text-[9px] text-on-surface-variant">
+                                  {cand.boss_share_pct} % mémoire
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Autre modèle personnalisé + actions */}
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <input
+                          type="text"
+                          value={bossCustomModel}
+                          onChange={(e) => {
+                            setBossCustomModel(e.target.value);
+                            if (e.target.value.trim()) setBossModeInput('manual');
+                          }}
+                          placeholder="Ou saisir un autre modèle Ollama personnalisé…"
+                          className="min-w-[180px] flex-1 rounded-md border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 font-mono text-[11px] text-on-surface placeholder:text-on-surface-variant/70 outline-none focus:border-primary"
+                        />
+                        <button
+                          type="button"
+                          disabled={bossBusy || (bossModeInput === 'manual' && !(bossCustomModel.trim() || bossModelInput.trim()))}
+                          onClick={() => handleChangeBossModel(bossCustomModel.trim() || bossModelInput, bossModeInput)}
+                          className="rounded-md bg-primary px-3 py-1.5 text-[11px] font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-45"
+                        >
+                          {bossBusy ? 'Activation…' : 'Appliquer'}
+                        </button>
+                        {onboarding.elastic_active && (
+                          <button
+                            type="button"
+                            disabled={bossBusy}
+                            onClick={handleRebalanceBoss}
+                            title="Rééquilibrer maintenant selon la mémoire occupée par les ouvriers"
+                            className="rounded-md border border-outline-variant bg-surface-container px-2.5 py-1.5 text-[11px] font-medium text-on-surface transition hover:border-primary/50 disabled:opacity-45"
+                          >
+                            Rééquilibrer
+                          </button>
+                        )}
+                        {onboarding.configured_orchestrator && (
+                          <button
+                            type="button"
+                            disabled={bossBusy}
+                            onClick={handleResetBossModel}
+                            title="Désactiver l'Orchestrateur actuel (libérer la VRAM)"
+                            className="rounded-md border border-outline-variant bg-surface-container px-2.5 py-1.5 text-[11px] font-medium text-on-surface-variant transition hover:border-error/50 hover:text-error disabled:opacity-45"
+                          >
+                            Désactiver
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-lg border border-outline-variant bg-surface-container-low p-4 space-y-2.5">
+                  <div className="flex items-center gap-2">
+                    <Cpu className="h-4 w-4 text-secondary" />
+                    <span className="text-xs font-semibold">Profil matériel &amp; moteur IA local</span>
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-3 text-[11px]">
+                    <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
+                      <div className="text-[10px] text-on-surface-variant">Profil détecté</div>
+                      <div className="mt-0.5 truncate font-medium">
+                        {cluster?.hardware_profile || cluster?.cluster_label || '—'}
+                      </div>
+                    </div>
+                    <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
+                      <div className="text-[10px] text-on-surface-variant">Moteur Ollama</div>
+                      <div className="mt-0.5 flex items-center gap-1.5 font-mono font-medium">
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            cluster?.ollama_online ? 'bg-success' : 'bg-error'
+                          }`}
+                        />
+                        {cluster?.ollama_online ? 'En ligne' : 'Hors ligne'}
+                      </div>
+                    </div>
+                    <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
+                      <div className="text-[10px] text-on-surface-variant">Modèles chauds recommandés</div>
+                      <div className="mt-0.5 font-mono font-medium">
+                        {resources?.memory_env.recommended_max_models ?? cluster?.recommended_max_models ?? 1} simultané(s)
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* ONGLET 2 : AGENTS */}
             {tab === 'agents' && (
@@ -893,13 +1325,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {/* ONGLET 4 : PLACE & STOCKAGE */}
+            {/* ONGLET 4 : PLACE & STOCKAGE (2 ENVIRONNEMENTS DYNAMIQUES) */}
             {tab === 'storage' && (
               <div className="space-y-4">
                 <div>
-                  <h3 className="font-headline text-sm font-bold">Place &amp; stockage</h3>
+                  <h3 className="font-headline text-sm font-bold">
+                    2 Environnements de ressources (dynamiques)
+                  </h3>
                   <p className="text-xs text-on-surface-variant">
-                    Occupation mémoire du cluster (VRAM + RAM), modèles chargés et stockage NAS / RAG.
+                    Scannés en temps réel selon les programmes actifs : <strong>Mémoire (RAM/VRAM)</strong> pour les modèles IA et <strong>Stockage</strong> pour la mémoire IA &amp; les presets d&apos;agents.
                   </p>
                 </div>
 
@@ -909,86 +1343,354 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
 
-                {/* Mémoire unifiée du cluster */}
-                <div className="rounded-lg border border-outline-variant bg-surface-container-low p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Server className="h-4 w-4 text-primary" />
-                      <span className="text-xs font-semibold">Mémoire unifiée du cluster</span>
+                {/* ENVIRONNEMENT 1 : MÉMOIRE VIVE (RAM) & VRAM GPU POUR LES MODÈLES IA */}
+                {(() => {
+                  const mem = resources?.memory_env;
+                  const memPct = mem ? mem.budget_used_pct : vramPct;
+                  return (
+                    <div className="rounded-lg border border-outline-variant bg-surface-container-low p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Server className="h-4 w-4 text-primary" />
+                          <div>
+                            <div className="text-xs font-semibold">
+                              1. Mémoire vive (RAM) &amp; VRAM — Modèles IA
+                            </div>
+                            <div className="text-[10px] text-on-surface-variant">
+                              S&apos;adapte automatiquement selon les autres logiciels actifs sur l&apos;appareil
+                            </div>
+                          </div>
+                        </div>
+                        <span className="font-mono text-xs tabular-nums">
+                          {mem
+                            ? `${fmtFr(mem.models_loaded_gb)} / ${fmtFr(mem.effective_budget_gb)} Go alloués`
+                            : cluster
+                              ? `${fmtFr(cluster.vram_used_gb)} / ${fmtFr(cluster.vram_total_gb)} Go`
+                              : '—'}
+                        </span>
+                      </div>
+
+                      {/* Sélecteur Auto dynamique vs Manuel */}
+                      <div className="flex flex-wrap items-center gap-2 rounded-md border border-outline-variant/60 bg-surface-container-lowest p-2.5">
+                        <div className="inline-flex rounded-md border border-outline-variant bg-surface-container-low p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMemModeInput('auto');
+                              setPolicyDirty(true);
+                            }}
+                            className={`rounded px-2.5 py-1 font-medium transition ${
+                              memModeInput === 'auto'
+                                ? 'bg-primary text-on-primary'
+                                : 'text-on-surface-variant hover:text-on-surface'
+                            }`}
+                          >
+                            Auto (max dynamique)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMemModeInput('manual');
+                              setPolicyDirty(true);
+                            }}
+                            className={`rounded px-2.5 py-1 font-medium transition ${
+                              memModeInput === 'manual'
+                                ? 'bg-primary text-on-primary'
+                                : 'text-on-surface-variant hover:text-on-surface'
+                            }`}
+                          >
+                            Manuel (Go)
+                          </button>
+                        </div>
+
+                        {memModeInput === 'manual' && (
+                          <div className="flex items-center gap-1.5 text-xs">
+                            <input
+                              type="number"
+                              min={1}
+                              max={2048}
+                              step={0.5}
+                              value={memLimitInput}
+                              onChange={(e) => {
+                                setMemLimitInput(e.target.value);
+                                setPolicyDirty(true);
+                              }}
+                              className="w-20 rounded border border-outline-variant bg-surface-container-low px-2 py-1 font-mono text-xs text-on-surface outline-none focus:border-primary"
+                            />
+                            <span className="text-[11px] text-on-surface-variant">Go max</span>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => handleSaveResourcePolicy('memory')}
+                          disabled={storageBusy === 'memory'}
+                          className="ml-auto rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-50"
+                        >
+                          {storageBusy === 'memory' ? 'Application...' : 'Appliquer'}
+                        </button>
+                      </div>
+
+                      <div className="h-2.5 w-full overflow-hidden rounded-full bg-surface-container-high">
+                        <div
+                          className={`h-full rounded-full transition-all ${
+                            memPct > 88 ? 'bg-error' : 'bg-primary'
+                          }`}
+                          style={{ width: `${Math.min(100, memPct)}%` }}
+                        />
+                      </div>
+
+                      {mem && (
+                        <div className="grid gap-2 sm:grid-cols-4 text-[11px]">
+                          <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2">
+                            <div className="text-[10px] text-on-surface-variant">Disponible maintenant</div>
+                            <div className="mt-0.5 font-mono font-semibold text-success">
+                              {fmtFr(mem.headroom_now_gb)} Go
+                            </div>
+                          </div>
+                          <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2">
+                            <div className="text-[10px] text-on-surface-variant">Autres programmes</div>
+                            <div className="mt-0.5 font-mono font-medium">
+                              {fmtFr(mem.other_programs_gb)} Go
+                            </div>
+                          </div>
+                          <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2">
+                            <div className="text-[10px] text-on-surface-variant">VRAM GPU libre</div>
+                            <div className="mt-0.5 font-mono font-medium">
+                              {mem.gpu_total_gb > 0
+                                ? `${fmtFr(mem.gpu_free_gb)} / ${fmtFr(mem.gpu_total_gb)} Go`
+                                : mem.is_unified_memory
+                                  ? 'Unifiée Metal'
+                                  : 'CPU seul'}
+                            </div>
+                          </div>
+                          <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2">
+                            <div className="text-[10px] text-on-surface-variant">RAM système libre</div>
+                            <div className="mt-0.5 font-mono font-medium">
+                              {fmtFr(mem.ram_free_gb)} / {fmtFr(mem.ram_total_gb)} Go
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {mem?.capped_by_live_load && (
+                        <div className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+                          Plafond manuel temporairement réduit à {fmtFr(mem.effective_budget_gb)} Go car d&apos;autres programmes occupent actuellement {fmtFr(mem.other_programs_gb)} Go.
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-on-surface-variant">
+                        <span>
+                          Modèles chargés : <strong className="text-on-surface">{cluster?.active_count ?? 0}</strong> ·
+                          Capacité recommandée : <strong className="text-on-surface">{mem?.recommended_max_models ?? 1}</strong> simultané(s) ·
+                          Réserve OS : <strong className="text-on-surface">{mem ? fmtFr(mem.reserve_os_gb) : '—'} Go</strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleUnloadIdle}
+                          disabled={storageBusy === 'unload'}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-outline-variant bg-surface-container px-2.5 py-1 text-[11px] font-medium text-on-surface transition hover:border-primary/50 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          {storageBusy === 'unload' ? 'Libération...' : 'Libérer les modèles inactifs'}
+                        </button>
+                      </div>
+
+                      {/* Compatibilité en temps réel des modèles de la bibliothèque */}
+                      {resources?.model_compatibility && resources.model_compatibility.length > 0 && (
+                        <div className="space-y-1.5 pt-1 border-t border-outline-variant/50">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                            Compatibilité temps réel de la bibliothèque de modèles
+                          </div>
+                          <div className="grid gap-1.5 sm:grid-cols-2">
+                            {resources.model_compatibility.map((m) => (
+                              <div
+                                key={m.id}
+                                className="flex items-center justify-between gap-2 rounded border border-outline-variant/50 bg-surface-container-lowest px-2.5 py-1.5 text-[11px]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="truncate font-mono font-medium text-on-surface">
+                                    {m.id}
+                                  </div>
+                                  <div className="truncate text-[10px] text-on-surface-variant">
+                                    {m.role} · {fmtFr(m.required_gb)} Go
+                                  </div>
+                                </div>
+                                <span
+                                  className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold ${
+                                    m.loaded
+                                      ? 'bg-primary/20 text-primary'
+                                      : m.tier === 'gpu_optimal' && m.fits_now
+                                        ? 'bg-success/15 text-success'
+                                        : m.tier === 'ram_offload' && m.fits_now
+                                          ? 'bg-secondary/15 text-secondary'
+                                          : 'bg-error/15 text-error'
+                                  }`}
+                                >
+                                  {m.loaded
+                                    ? 'Chargé'
+                                    : m.tier === 'gpu_optimal' && m.fits_now
+                                      ? 'GPU OK'
+                                      : m.tier === 'ram_offload' && m.fits_now
+                                        ? 'RAM OK'
+                                        : 'Trop grand'}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    <span className="font-mono text-xs tabular-nums">
-                      {cluster
-                        ? `${fmtFr(cluster.vram_used_gb)} / ${fmtFr(cluster.vram_total_gb)} Go (${vramPct} %)`
-                        : '—'}
-                    </span>
-                  </div>
+                  );
+                })()}
 
-                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-surface-container-high">
-                    <div
-                      className={`h-full rounded-full transition-all ${
-                        vramPct > 88 ? 'bg-error' : 'bg-primary'
-                      }`}
-                      style={{ width: `${Math.min(100, vramPct)}%` }}
-                    />
-                  </div>
+                {/* ENVIRONNEMENT 2 : STOCKAGE DISQUE (MÉMOIRE IA, PRESETS & CHAÎNES D'AGENTS) */}
+                {(() => {
+                  const st = resources?.storage_env;
+                  const diskPct = st ? st.budget_used_pct : (cluster?.storage_pct ?? 0);
+                  return (
+                    <div className="rounded-lg border border-outline-variant bg-surface-container-low p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <HardDrive className="h-4 w-4 text-secondary" />
+                          <div>
+                            <div className="text-xs font-semibold">
+                              2. Stockage — Mémoire IA, Presets &amp; Chaînes d&apos;agents
+                            </div>
+                            <div className="text-[10px] text-on-surface-variant">
+                              Espace alloué aux archives RAG/Vault, presets d&apos;agents et modèles locaux
+                            </div>
+                          </div>
+                        </div>
+                        <span className="font-mono text-xs tabular-nums">
+                          {st
+                            ? `${fmtFr(st.nexus_total_gb)} / ${fmtFr(st.effective_budget_gb)} Go alloués`
+                            : '—'}
+                        </span>
+                      </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-on-surface-variant">
-                    <span>
-                      Modèles chargés : <strong className="text-on-surface">{cluster?.active_count ?? 0}</strong> ·
-                      Installés : <strong className="text-on-surface">{cluster?.models.length ?? 0}</strong>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleUnloadIdle}
-                      disabled={storageBusy === 'unload'}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-outline-variant bg-surface-container px-2.5 py-1 text-[11px] font-medium text-on-surface transition hover:border-primary/50 disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                      {storageBusy === 'unload' ? 'Libération...' : 'Libérer les modèles inactifs'}
-                    </button>
-                  </div>
-                </div>
+                      {/* Sélecteur Auto dynamique vs Manuel */}
+                      <div className="flex flex-wrap items-center gap-2 rounded-md border border-outline-variant/60 bg-surface-container-lowest p-2.5">
+                        <div className="inline-flex rounded-md border border-outline-variant bg-surface-container-low p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDiskModeInput('auto');
+                              setPolicyDirty(true);
+                            }}
+                            className={`rounded px-2.5 py-1 font-medium transition ${
+                              diskModeInput === 'auto'
+                                ? 'bg-secondary text-white'
+                                : 'text-on-surface-variant hover:text-on-surface'
+                            }`}
+                          >
+                            Auto (max dynamique)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDiskModeInput('manual');
+                              setPolicyDirty(true);
+                            }}
+                            className={`rounded px-2.5 py-1 font-medium transition ${
+                              diskModeInput === 'manual'
+                                ? 'bg-secondary text-white'
+                                : 'text-on-surface-variant hover:text-on-surface'
+                            }`}
+                          >
+                            Manuel (Go)
+                          </button>
+                        </div>
 
-                {/* Stockage NAS & Index RAG */}
-                <div className="rounded-lg border border-outline-variant bg-surface-container-low p-4 space-y-3">
-                  <div className="flex items-center gap-2">
-                    <HardDrive className="h-4 w-4 text-secondary" />
-                    <span className="text-xs font-semibold">Stockage NAS &amp; index RAG</span>
-                  </div>
+                        {diskModeInput === 'manual' && (
+                          <div className="flex items-center gap-1.5 text-xs">
+                            <input
+                              type="number"
+                              min={1}
+                              max={100000}
+                              step={1}
+                              value={diskLimitInput}
+                              onChange={(e) => {
+                                setDiskLimitInput(e.target.value);
+                                setPolicyDirty(true);
+                              }}
+                              className="w-24 rounded border border-outline-variant bg-surface-container-low px-2 py-1 font-mono text-xs text-on-surface outline-none focus:border-secondary"
+                            />
+                            <span className="text-[11px] text-on-surface-variant">Go max</span>
+                          </div>
+                        )}
 
-                  <div className="grid gap-2 sm:grid-cols-3 text-[11px]">
-                    <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
-                      <div className="text-[10px] text-on-surface-variant">Modèle d&apos;embedding</div>
-                      <div className="mt-0.5 truncate font-mono font-medium">
-                        {ragStatus?.embedding_model || '—'}
+                        <button
+                          type="button"
+                          onClick={() => handleSaveResourcePolicy('storage')}
+                          disabled={storageBusy === 'storage'}
+                          className="ml-auto rounded-md bg-secondary px-2.5 py-1 text-[11px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                        >
+                          {storageBusy === 'storage' ? 'Application...' : 'Appliquer'}
+                        </button>
+                      </div>
+
+                      <div className="h-2.5 w-full overflow-hidden rounded-full bg-surface-container-high">
+                        <div
+                          className={`h-full rounded-full transition-all ${
+                            diskPct > 90 ? 'bg-error' : 'bg-secondary'
+                          }`}
+                          style={{ width: `${Math.min(100, diskPct)}%` }}
+                        />
+                      </div>
+
+                      <div className="grid gap-2 sm:grid-cols-3 text-[11px]">
+                        <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
+                          <div className="text-[10px] text-on-surface-variant">Modèles IA stockés</div>
+                          <div className="mt-0.5 font-mono font-semibold">
+                            {st ? `${fmtFr(st.breakdown.models_disk_gb)} Go` : '—'}
+                          </div>
+                          <div className="text-[10px] text-on-surface-variant">
+                            {st?.counts.models_installed ?? cluster?.models.length ?? 0} modèle(s) installé(s)
+                          </div>
+                        </div>
+
+                        <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
+                          <div className="text-[10px] text-on-surface-variant">Mémoire des IA (RAG / Vault)</div>
+                          <div className="mt-0.5 font-mono font-semibold">
+                            {st ? `${fmtFr(st.breakdown.ai_memory_mb)} Mo` : '—'}
+                          </div>
+                          <div className="text-[10px] text-on-surface-variant">
+                            {ragStatus?.indexed_documents ?? 0} doc(s) · {(st?.counts.vault_files ?? 0) + (st?.counts.nas_files ?? 0)} fichier(s)
+                          </div>
+                        </div>
+
+                        <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
+                          <div className="text-[10px] text-on-surface-variant">Presets &amp; Chaînes d&apos;agents</div>
+                          <div className="mt-0.5 font-mono font-semibold">
+                            {st ? `${fmtFr(st.breakdown.presets_and_chains_mb)} Mo` : '—'}
+                          </div>
+                          <div className="text-[10px] text-on-surface-variant">
+                            {(st?.counts.presets ?? 0) + (st?.counts.enterprise_templates ?? 0)} presets · {st?.counts.active_chains ?? 0} chaîne(s)
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-on-surface-variant">
+                        <span>
+                          Restant dans le quota :{' '}
+                          <strong className="text-on-surface">{st ? `${fmtFr(st.remaining_gb)} Go` : '—'}</strong> ·
+                          Disque libre OS :{' '}
+                          <strong className="text-on-surface">{st ? `${fmtFr(st.disk_free_gb)} Go` : '—'}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleReindexRag}
+                          disabled={storageBusy === 'rag'}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-outline-variant bg-surface-container px-3 py-1.5 text-[11px] font-medium text-on-surface transition hover:border-primary/50 disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${storageBusy === 'rag' ? 'animate-spin' : ''}`} />
+                          {storageBusy === 'rag' ? 'Indexation en cours...' : 'Réindexer les documents NAS'}
+                        </button>
                       </div>
                     </div>
-                    <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
-                      <div className="text-[10px] text-on-surface-variant">Documents indexés</div>
-                      <div className="mt-0.5 font-mono font-medium">
-                        {ragStatus?.indexed_documents ?? 0}
-                      </div>
-                    </div>
-                    <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
-                      <div className="text-[10px] text-on-surface-variant">Statut RAG</div>
-                      <div className="mt-0.5 font-mono font-medium">
-                        {ragStatus?.qdrant_status || 'Local'}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      onClick={handleReindexRag}
-                      disabled={storageBusy === 'rag'}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-outline-variant bg-surface-container px-3 py-1.5 text-[11px] font-medium text-on-surface transition hover:border-primary/50 disabled:opacity-50"
-                    >
-                      <RefreshCw className={`h-3 w-3 ${storageBusy === 'rag' ? 'animate-spin' : ''}`} />
-                      {storageBusy === 'rag' ? 'Indexation en cours...' : 'Réindexer les documents NAS'}
-                    </button>
-                  </div>
-                </div>
+                  );
+                })()}
               </div>
             )}
           </div>
