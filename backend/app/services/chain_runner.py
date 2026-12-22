@@ -24,7 +24,7 @@ from app.services.ai_connector import validate_connector_url
 from app.services.diagnostics import recompute_chain_health, record_incident, resolve_node_incidents
 from app.services.local_rag import search_tenant_documents
 from app.services.resource_manager import estimate_model_size_gb, get_configured_orchestrator
-from app.services.skill_guardrails import apply_skill_guardrails, check_python_syntax
+from app.services.skill_guardrails import apply_skill_guardrails, check_python_syntax, strip_think_tags
 from app.services.ws_manager import ws_manager
 
 _settings = get_settings()
@@ -314,7 +314,7 @@ async def execute_chain_real(
             "4. Ne révèle jamais de clés API ni de secrets."
         )
         temperature = float(d.get("temperature", 0.2) or 0.2)
-        timeout_sec = max(float(d.get("timeout_sec", 45) or 45), 60.0)
+        timeout_sec = max(float(d.get("timeout_sec", 60) or 60), 360.0)
 
         url = f"{_normalize_v1(effective_base_url)}/chat/completions"
         headers = {"Content-Type": "application/json"}
@@ -453,7 +453,7 @@ async def execute_chain_real(
             res_json = resp.json()
             if is_ollama_local:
                 msg_obj = res_json.get("message") or {}
-                reply_text = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+                reply_text = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "")
                 tok_in = int(res_json.get("prompt_eval_count") or max(1, len(context_text) // 4))
                 tok_out = int(res_json.get("eval_count") or max(1, len(reply_text) // 4))
                 eval_ns = int(res_json.get("eval_duration") or 0)

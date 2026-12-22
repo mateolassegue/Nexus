@@ -16,8 +16,19 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 
+def strip_think_tags(text: str) -> str:
+    """Supprime les blocs `<think>...</think>` éventuellement émis par DeepSeek-R1 / Qwen3."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    # Si un bloc `<think>` n'a pas été fermé avant la limite de tokens
+    if "<think>" in cleaned.lower():
+        cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
 def strip_markdown_fence(text: str) -> str:
-    raw = (text or "").strip()
+    raw = strip_think_tags(text or "")
     m = re.search(r"```(?:json|python|bash|sh)?\s*(.*?)```", raw, flags=re.DOTALL | re.IGNORECASE)
     return m.group(1).strip() if m else raw
 

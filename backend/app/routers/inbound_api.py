@@ -40,6 +40,7 @@ from app.services.skill_guardrails import (
     check_python_syntax,
     extract_openai_tool_calls,
     normalize_ollama_messages_for_tools,
+    strip_think_tags,
 )
 from app.services.ws_manager import ws_manager
 
@@ -673,58 +674,77 @@ async def openai_chat_completions(
             if m["role"] in ("user", "assistant") and m["content"]
         ]
 
-        async with httpx.AsyncClient(timeout=240.0, verify=False, trust_env=False) as client:
-            r_tags = await client.get("http://127.0.0.1:11434/api/tags", timeout=3.0)
-            avail = [
-                m.get("name", "")
-                for m in (r_tags.json().get("models", []) if r_tags.status_code == 200 else [])
-                if m.get("name") and "embed" not in m.get("name", "").lower()
-            ]
-            if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
-                boss = get_configured_orchestrator()
-                used_model = boss if (boss and boss in avail) else avail[0]
+        try:
+            async with httpx.AsyncClient(timeout=420.0, verify=False, trust_env=False) as client:
+                r_tags = await client.get("http://127.0.0.1:11434/api/tags", timeout=3.0)
+                avail = [
+                    m.get("name", "")
+                    for m in (r_tags.json().get("models", []) if r_tags.status_code == 200 else [])
+                    if m.get("name") and "embed" not in m.get("name", "").lower()
+                ]
+                if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
+                    boss = get_configured_orchestrator()
+                    used_model = boss if (boss and boss in avail) else avail[0]
 
-            chat_req: Dict[str, Any] = {
-                "model": used_model,
-                "stream": False,
-                "think": False,
-                "messages": ollama_msgs,
-                "options": {
-                    "temperature": resolved_ag["temperature"],
-                    "num_predict": eff_max_tokens,
-                },
-            }
-            if resolved_ag["expect_json"] or (payload.response_format and payload.response_format.get("type") == "json_object"):
-                chat_req["format"] = "json"
+                chat_req: Dict[str, Any] = {
+                    "model": used_model,
+                    "stream": False,
+                    "think": False,
+                    "messages": ollama_msgs,
+                    "options": {
+                        "temperature": resolved_ag["temperature"],
+                        "num_predict": eff_max_tokens,
+                    },
+                }
+                if resolved_ag["expect_json"] or (payload.response_format and payload.response_format.get("type") == "json_object"):
+                    chat_req["format"] = "json"
 
-            r = await client.post("http://127.0.0.1:11434/api/chat", json=chat_req)
-            if r.status_code != 200:
-                raise HTTPException(status_code=502, detail=f"Ollama HTTP {r.status_code}")
-            data = r.json()
-            msg_obj = data.get("message") or {}
-            content = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+                r = await client.post("http://127.0.0.1:11434/api/chat", json=chat_req)
+                if r.status_code != 200:
+                    raise HTTPException(status_code=502, detail=f"Ollama HTTP {r.status_code}")
+                data = r.json()
+                msg_obj = data.get("message") or {}
+                content = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "")
 
-            # Auto-réparation AST Python 1-coup pour agent code
-            if "code_gen" in resolved_ag["skills"] and "agent-coder" == eco_agent_direct["key"]:
-                ast_ok, ast_err = check_python_syntax(content)
-                if not ast_ok and ast_err:
-                    rep = await client.post(
-                        "http://127.0.0.1:11434/api/chat",
-                        json={
-                            "model": used_model,
-                            "stream": False,
-                            "think": False,
-                            "messages": ollama_msgs + [
-                                {"role": "assistant", "content": content},
-                                {"role": "user", "content": f"Erreur de syntaxe ({ast_err}). Corrige et renvoie UNIQUEMENT un bloc ```python``` complet et valide."},
-                            ],
-                            "options": {"temperature": 0.0, "num_predict": eff_max_tokens},
-                        },
-                    )
-                    if rep.status_code == 200:
-                        fixed = ((rep.json().get("message") or {}).get("content") or "").strip()
-                        if fixed and check_python_syntax(fixed)[0]:
-                            content = fixed
+                # Auto-réparation AST Python 1-coup pour agent code
+                if "code_gen" in resolved_ag["skills"] and "agent-coder" == eco_agent_direct["key"]:
+                    ast_ok, ast_err = check_python_syntax(content)
+                    if not ast_ok and ast_err:
+                        rep = await client.post(
+                            "http://127.0.0.1:11434/api/chat",
+                            json={
+                                "model": used_model,
+                                "stream": False,
+                                "think": False,
+                                "messages": ollama_msgs + [
+                                    {"role": "assistant", "content": content},
+                                    {"role": "user", "content": f"Erreur de syntaxe ({ast_err}). Corrige et renvoie UNIQUEMENT un bloc ```python``` complet et valide."},
+                                ],
+                                "options": {"temperature": 0.0, "num_predict": eff_max_tokens},
+                            },
+                        )
+                        if rep.status_code == 200:
+                            fixed = strip_think_tags((rep.json().get("message") or {}).get("content") or "")
+                            if fixed and check_python_syntax(fixed)[0]:
+                                content = fixed
+
+                # Relais VRAM : décharge les modèles spécialistes hors Boss après appel direct pour libérer la VRAM/RAM
+                boss_now = (get_configured_orchestrator() or "").strip()
+                if used_model != boss_now:
+                    try:
+                        await client.post(
+                            "http://127.0.0.1:11434/api/generate",
+                            json={"model": used_model, "prompt": "", "stream": False, "keep_alive": 0},
+                            timeout=10.0,
+                        )
+                    except Exception:
+                        pass
+        except HTTPException:
+            raise
+        except httpx.TimeoutException:
+            raise HTTPException(status_code=504, detail=f"Timeout Ollama sur {used_model} (>420s).")
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Erreur moteur local ({type(exc).__name__}).")
 
         # Garde-fous déterministes des skills (TVA finance, SKU ERP, JSON strict)
         content = apply_skill_guardrails(content, resolved_ag["skills"], user_input=prompt, label=resolved_ag["name"])
