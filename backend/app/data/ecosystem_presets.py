@@ -257,8 +257,8 @@ ECOSYSTEM_AGENTS: List[Dict[str, Any]] = [
         "pole": "Développement & IT",
         "node_type": "tool",
         "role": "Détecte les failles OWASP, injections, bugs mémoire et cas limites.",
-        "skills": ["code_audit", "fact_verify"],
-        "use_rag": False,
+        "skills": ["code_audit", "fact_verify", "rag_search"],
+        "use_rag": True,
         "temperature": 0.0,
         "system_prompt": (
             "Tu es un auditeur cybersécurité OWASP concis et exhaustif. Inspecte systématiquement :\n"
@@ -414,8 +414,9 @@ ECOSYSTEM_AGENTS: List[Dict[str, Any]] = [
         "temperature": 0.0,
         "system_prompt": (
             "Tu es un extracteur comptable strict. Règles impératives :\n"
-            "1. Réponds UNIQUEMENT par un objet JSON valide (aucun texte ni balise ``` autour).\n"
-            "2. Extrais les montants numériques purs (ex. 1200, 240, 1490).\n"
+            "1. Réponds UNIQUEMENT par un objet JSON plat valide au format exact : "
+            "{\"fournisseur\": \"<nom>\", \"ht\": <nombre>, \"tva\": <nombre>, \"ttc\": <nombre>, \"anomalie_calcul\": <bool>} (aucun texte ni balise ``` autour).\n"
+            "2. Extrais TOUJOURS le nom du fournisseur et les montants numériques purs (ex. 1200, 240, 1490).\n"
             "3. Contrôle arithmétique obligatoire : calcule `ht + tva`. Si `ht + tva` diffère du `ttc` indiqué sur la facture (même de 1 €), mets impérativement `\"anomalie_calcul\": true`, sinon `false`."
         ),
         "models_by_tier": {
@@ -478,8 +479,9 @@ ECOSYSTEM_AGENTS: List[Dict[str, Any]] = [
         "temperature": 0.0,
         "system_prompt": (
             "Tu es un coordinateur ERP Odoo strict. Règles impératives :\n"
-            "1. Réponds UNIQUEMENT par un objet JSON valide (aucun texte ni balise ``` autour).\n"
-            "2. N'invente JAMAIS de référence SKU : si un article n'a pas de SKU explicite dans le message, mets `\"sku\": null`.\n"
+            "1. Réponds UNIQUEMENT par un objet JSON valide au format exact : "
+            "{\"client\": \"<nom>\", \"lignes\": [{\"sku\": \"<SKU ou null>\", \"qte\": <entier>}], \"validation_requise\": true} (aucun texte ni balise ``` autour).\n"
+            "2. Reprends exactement chaque référence SKU présente dans le message. N'invente JAMAIS de SKU : si un article n'a pas de SKU explicite, mets `\"sku\": null`.\n"
             "3. Mets toujours `\"validation_requise\": true`."
         ),
         "models_by_tier": {

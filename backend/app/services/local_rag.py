@@ -235,13 +235,19 @@ async def search_tenant_documents(
     )
     q_vec = q_vecs[0]
 
+    import re as _re
+    q_tokens = {t for t in _re.findall(r"[a-zàâäéèêëïîôöùûüç0-9_-]{3,}", query.lower()) if t not in {"les", "des", "une", "pour", "dans", "nos", "est", "sont", "quel", "quelle", "quels", "quelles", "avec", "sur", "par", "que", "qui", "notre", "votre"}}
     scored = []
     for c in chunks:
-        score = _cosine_similarity(q_vec, c.get("embedding", []))
+        cos = _cosine_similarity(q_vec, c.get("embedding", []))
+        c_low = (c.get("source", "") + " " + c.get("text", "")).lower()
+        kw_hits = sum(1 for t in q_tokens if t in c_low)
+        kw_bonus = min(0.28, (kw_hits / max(1, len(q_tokens))) * 0.35) if q_tokens else 0.0
+        hybrid = min(1.0, cos + kw_bonus)
         scored.append({
             "source": c["source"],
             "chunk_index": c["chunk_index"],
-            "score": round(score, 4),
+            "score": round(hybrid, 4),
             "text": c["text"],
         })
     scored.sort(key=lambda x: x["score"], reverse=True)

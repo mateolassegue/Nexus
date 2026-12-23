@@ -61,3 +61,4 @@ Toutes les requêtes passent par le **Boss/Orchestrateur** du palier (`backend/a
 - **2026-12-23 07:43 UTC** — Endurance 100 prompts (`T6`, `P050`) : **44/50 (88.0 %)**, routage Boss **88.0 %**, P50=5.8s
 - **2026-12-23 07:52 UTC** — Endurance 100 prompts (`T6`, `P075`) : **67/75 (89.3 %)**, routage Boss **92.0 %**, P50=7.2s
 - **2026-12-23 08:05 UTC** — Endurance 100 prompts (`T6`, `P100-FINAL`) : **88/100 (88.0 %)**, routage Boss **94.0 %**, P50=18.0s
+- **2026-12-23 08:08 UTC** — Correctifs post-endurance appliqués & vérifiés **6/6 (100 %)** + 14/14 pytest : recherche RAG hybride cosinus+mots-clés (`local_rag.py`), schémas JSON canoniques pour `agent-erp` / `agent-finance-json`, `use_rag=True` pour `agent-auditor`, priorité docs internes dans `boss_router.py`.
