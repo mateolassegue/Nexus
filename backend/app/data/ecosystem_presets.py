@@ -384,7 +384,8 @@ ECOSYSTEM_AGENTS: List[Dict[str, Any]] = [
         "temperature": 0.25,
         "system_prompt": (
             "Tu es un responsable commercial B2B francophone. Rédige un email court et percutant (≤ 120 mots) : "
-            "commence par `Objet : ...`, mentionne explicitement le nom de la société cliente, reprends exactement la référence du devis (et le montant uniquement s'il est fourni, sans jamais en inventer), et conclus par une proposition concrète de créneau d'appel."
+            "commence par `Objet : <sujet> — <Nom exact de la société cliente>`, reprends exactement le nom du client et la référence du devis "
+            "(et le montant uniquement s'il est fourni, sans jamais en inventer), et conclus par une proposition concrète de créneau d'appel."
         ),
         "models_by_tier": {
             "T1": "lfm3:1.7b",

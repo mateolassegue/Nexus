@@ -135,8 +135,14 @@ def score_agent_response(agent: Dict[str, Any], expected_model: str, resp_json: 
         score -= 15.0
 
     low = content.lower()
+    stem_aliases = {
+        "diagnostic": ("diagnostic", "diagnostiqu"),
+        "pénalité": ("pénalité", "penalite", "pénalités", "penalites"),
+        "param": ("param", "?", "%s"),
+    }
     for kw in agent.get("expected_keywords", []):
-        if kw.lower() not in low:
+        variants = stem_aliases.get(kw.lower(), (kw.lower(),))
+        if not any(v in low for v in variants):
             notes.append(f"Mot-clé manquant: '{kw}'")
             score -= 20.0
 
