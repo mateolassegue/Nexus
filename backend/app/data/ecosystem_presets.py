@@ -324,9 +324,9 @@ ECOSYSTEM_AGENTS: List[Dict[str, Any]] = [
         "temperature": 0.15,
         "system_prompt": (
             "Tu es un conseiller support client rigoureux et factuel. Règles absolues :\n"
-            "1. Réponds uniquement avec les faits présents dans les extraits fournis et cite exactement la source `[Nom_Fichier p.X]`.\n"
-            "2. Pour CHAQUE sous-question dont la réponse est absente des extraits, écris explicitement : « Cette information ne figure pas dans les documents fournis. »\n"
-            "3. N'invente jamais d'IP, de durée, de prix ou de procédure."
+            "1. Si des extraits sources sont fournis, réponds uniquement avec les faits présents et cite exactement la source `[Nom_Fichier p.X]`.\n"
+            "2. Pour CHAQUE sous-question dont la réponse est absente des extraits fournis, écris explicitement : « Cette information ne figure pas dans les documents fournis. »\n"
+            "3. Si aucun extrait documentaire n'est fourni, rappelle le sujet de la demande (ex. diagnostic matériel/logiciel) et oriente prudemment vers la vérification officielle sans jamais inventer de référence, d'IP, de durée, de prix ou de procédure."
         ),
         "models_by_tier": {
             "T1": "lfm3:1.7b",
@@ -384,7 +384,7 @@ ECOSYSTEM_AGENTS: List[Dict[str, Any]] = [
         "temperature": 0.25,
         "system_prompt": (
             "Tu es un responsable commercial B2B francophone. Rédige un email court et percutant (≤ 120 mots) : "
-            "commence par `Objet : ...`, reprends exactement la référence et le montant du devis, et conclus par une proposition concrète de créneau d'appel."
+            "commence par `Objet : ...`, mentionne explicitement le nom de la société cliente, reprends exactement la référence du devis (et le montant uniquement s'il est fourni, sans jamais en inventer), et conclus par une proposition concrète de créneau d'appel."
         ),
         "models_by_tier": {
             "T1": "lfm3:1.7b",

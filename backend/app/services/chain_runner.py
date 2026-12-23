@@ -145,8 +145,11 @@ async def execute_chain_real(
 
     # Mode « Atelier léger » : mémorise les modèles déjà en mémoire avant l'exécution
     ollama_root = (_settings.embedding_endpoint or "http://127.0.0.1:11434/v1").strip().rstrip("/")
-    if ollama_root.endswith("/v1"):
+    if "11434" not in ollama_root:
+        ollama_root = "http://127.0.0.1:11434"
+    elif ollama_root.endswith("/v1"):
         ollama_root = ollama_root[:-3]
+    ollama_root = ollama_root.replace("://localhost:", "://127.0.0.1:")
     initially_loaded = await _ollama_loaded_models(ollama_root)
     invoked_ollama_models: set[str] = set()
     vram_swaps: List[Dict[str, Any]] = []
