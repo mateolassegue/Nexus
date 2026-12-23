@@ -16,7 +16,7 @@ Ce fichier sert de **mémoire persistante versionnée sur GitHub** afin qu’`ag
 | **T7** | Apple Silicon 32 – 36 Go unifiés | Boss `qwen3.5:9b-q4_K_M` | ✅ Validé | 100.0 / 100 | 12 / 12 | 567 s |
 | **T6** | Station GPU 24 Go (L4 / RTX 4090) | Boss `qwen3.5:9b-q4_K_M` | ✅ Validé | 100.0 / 100 | 12 / 12 | 284 s |
 | **T5** | Workstation GPU 16 Go | Boss `qwen3.5:4b` | ✅ Validé | 100.0 / 100 | 12 / 12 | 136 s |
-| **T4** | PC GPU Intermédiaire (12 Go VRAM) | Boss `qwen3.5:4b` | ⏳ À lancer | — | 0 / 12 | — |
+| **T4** | PC GPU Intermédiaire (12 Go VRAM) | Boss `qwen3.5:4b` | ✅ Validé | 100.0 / 100 | 12 / 12 | 99 s |
 | **T3** | PC GPU Entrée (8 Go VRAM) | Boss `lfm3:1.7b` | ⏳ À lancer | — | 0 / 12 | — |
 | **T2** | Portable Bureautique (16 Go RAM) | Boss `lfm3:1.7b` | ⏳ À lancer | — | 0 / 12 | — |
 | **T1** | Mini / Edge (8 Go RAM) | Boss `lfm3:1.7b` | ⏳ À lancer | — | 0 / 12 | — |
@@ -53,3 +53,4 @@ Toutes les requêtes passent par le **Boss/Orchestrateur** du palier (`backend/a
 - **2026-12-23 06:57 UTC** — Palier **T7** (Apple Silicon 32 – 36 Go unifiés, Boss `qwen3.5:9b-q4_K_M`) : **100.0/100 (12/12) via Orchestrateur**
 - **2026-12-23 07:10 UTC** — Palier **T6** (Station GPU 24 Go (L4 / RTX 4090), Boss `qwen3.5:9b-q4_K_M`) : **100.0/100 (12/12) via Orchestrateur**
 - **2026-12-23 07:16 UTC** — Palier **T5** (Workstation GPU 16 Go, Boss `qwen3.5:4b`) : **100.0/100 (12/12) via Orchestrateur**
+- **2026-12-23 07:22 UTC** — Palier **T4** (PC GPU Intermédiaire (12 Go VRAM), Boss `qwen3.5:4b`) : **100.0/100 (12/12) via Orchestrateur**
