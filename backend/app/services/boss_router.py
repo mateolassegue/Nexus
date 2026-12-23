@@ -152,8 +152,6 @@ async def route_request_via_boss(
             if has_tools:
                 tlist = ", ".join(tool_names or [])
                 user_msg += f"\n\n[Contexte IDE : outils disponibles = {tlist}]"
-            if has_chains:
-                user_msg += "\n[Chaînes multi-agents disponibles sur ce workspace]"
 
             r = await client.post(
                 f"{ollama_root}/api/chat",
