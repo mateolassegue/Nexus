@@ -971,6 +971,137 @@
           "notes": []
         }
       ]
+    },
+    "T2": {
+      "tier": "T2",
+      "tier_name": "Portable Bureautique (16 Go RAM)",
+      "boss_model": "lfm3:1.7b",
+      "orchestrated_via_boss": true,
+      "avg": 100.0,
+      "perfect": 12,
+      "total": 12,
+      "results": [
+        {
+          "test": "agent-coder",
+          "model": "boss:lfm3:1.7b->agent-coder@qwen2.5-coder:3b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-coder",
+          "routing_ms": 2933,
+          "score": 100.0,
+          "ms": 6573,
+          "notes": []
+        },
+        {
+          "test": "agent-auditor",
+          "model": "boss:lfm3:1.7b->agent-auditor@qwen3.5:4b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-auditor",
+          "routing_ms": 218,
+          "score": 100.0,
+          "ms": 4244,
+          "notes": []
+        },
+        {
+          "test": "agent-devops",
+          "model": "boss:lfm3:1.7b->agent-devops@qwen2.5-coder:3b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-devops",
+          "routing_ms": 143,
+          "score": 100.0,
+          "ms": 2091,
+          "notes": []
+        },
+        {
+          "test": "agent-rag-support",
+          "model": "boss:lfm3:1.7b->agent-rag-support@qwen3.5:4b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-rag-support",
+          "routing_ms": 156,
+          "score": 100.0,
+          "ms": 13253,
+          "notes": []
+        },
+        {
+          "test": "agent-verifier",
+          "model": "boss:lfm3:1.7b->agent-verifier@qwen3.5:4b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-verifier",
+          "routing_ms": 165,
+          "score": 100.0,
+          "ms": 4190,
+          "notes": []
+        },
+        {
+          "test": "agent-sales",
+          "model": "boss:lfm3:1.7b->agent-sales@qwen3.5:4b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-sales",
+          "routing_ms": 139,
+          "score": 100.0,
+          "ms": 8047,
+          "notes": []
+        },
+        {
+          "test": "agent-finance-json",
+          "model": "boss:lfm3:1.7b->agent-finance-json@qwen3.5:4b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-finance-json",
+          "routing_ms": 151,
+          "score": 100.0,
+          "ms": 4401,
+          "notes": []
+        },
+        {
+          "test": "agent-legal",
+          "model": "boss:lfm3:1.7b->agent-legal@qwen3.5:4b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-legal",
+          "routing_ms": 141,
+          "score": 100.0,
+          "ms": 9536,
+          "notes": []
+        },
+        {
+          "test": "agent-erp",
+          "model": "boss:lfm3:1.7b->agent-erp@qwen3.5:4b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-erp",
+          "routing_ms": 149,
+          "score": 100.0,
+          "ms": 3906,
+          "notes": []
+        },
+        {
+          "test": "agent-analyst",
+          "model": "boss:lfm3:1.7b->agent-analyst@qwen3.5:4b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-analyst",
+          "routing_ms": 140,
+          "score": 100.0,
+          "ms": 5825,
+          "notes": []
+        },
+        {
+          "test": "vscode-tool-calling",
+          "model": "boss:lfm3:1.7b->agent-coder@qwen2.5-coder:3b",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "agent-coder",
+          "routing_ms": 217,
+          "score": 100.0,
+          "ms": 2703,
+          "notes": []
+        },
+        {
+          "test": "multi-agent-chain",
+          "model": "boss:lfm3:1.7b->chain-791c1507",
+          "boss_model": "lfm3:1.7b",
+          "routed_to": "chain",
+          "routing_ms": 121,
+          "score": 100.0,
+          "ms": 6649,
+          "notes": []
+        }
+      ]
     }
   }
 }
