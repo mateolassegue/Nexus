@@ -532,6 +532,9 @@ async def openai_chat_completions(
             used_model = req_m
         elif eco_agent:
             used_model = resolve_agent_for_tier(eco_agent, active_tier_id)["recommended_model"]
+            # Sur T1, qwen2.5-coder:1.5b peine sur les schémas OpenAI tools -> utilise le Boss lfm3:1.7b
+            if used_model == "qwen2.5-coder:1.5b" and active_tier_id == "T1":
+                used_model = "lfm3:1.7b"
         else:
             used_model = (boss_decision.get("boss_model") if boss_decision else None) or get_configured_orchestrator() or "qwen3.5:9b-q4_K_M"
 
@@ -540,11 +543,9 @@ async def openai_chat_completions(
             tool_sys = (
                 "Tu es Nexus, un assistant ingénieur IA local compatible VS Code et outils externes. "
                 "RÈGLE IMPÉRATIVE : quand un outil fourni dans `tools` permet de lire, chercher, modifier ou tester, "
-                "tu DOIS appeler cet outil avec des arguments JSON exacts AVANT de répondre "
-                "(via `tool_calls` natif ou, à défaut, en renvoyant UNIQUEMENT l'objet JSON "
-                "{\"name\": \"<nom_outil>\", \"arguments\": {...}}). "
-                "Ne devine jamais le contenu d'un fichier sans appeler l'outil. "
-                "Dès que tu disposes des résultats d'outils (`role: tool`), réponds de façon claire, précise et concise en français."
+                "tu DOIS appeler cet outil avec des arguments JSON réels extraits de la demande AVANT de répondre "
+                "(ne recopie JAMAIS la définition du schéma comme {\"type\":\"string\"} ; passe la vraie valeur). "
+                "Dès que tu disposes des résultats d'outils (`role: tool`), réponds directement en français avec les valeurs obtenues."
             )
             ollama_msgs = [{"role": "system", "content": tool_sys}] + ollama_msgs
 
@@ -717,8 +718,8 @@ async def openai_chat_completions(
         tenant = db.query(Tenant).filter(Tenant.id == key_obj.tenant_id).first()
         if resolved_ag["use_rag"] and tenant and "source :" not in prompt.lower() and "sources officielles" not in prompt.lower():
             try:
-                rag_res = await search_tenant_documents(tenant, prompt, top_k=3)
-                hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.55]
+                rag_res = await search_tenant_documents(tenant, prompt, top_k=4)
+                hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.42]
                 if hits:
                     rag_ctx = "\n\n".join(f"[Source : {h['source']}]\n{h['text']}" for h in hits)
             except Exception:
@@ -994,8 +995,8 @@ async def openai_chat_completions(
     tenant = db.query(Tenant).filter(Tenant.id == key_obj.tenant_id).first()
     if tenant:
         try:
-            rag_res = await search_tenant_documents(tenant, prompt, top_k=3)
-            hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.58]
+            rag_res = await search_tenant_documents(tenant, prompt, top_k=4)
+            hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.42]
             if hits:
                 rag_ctx = "\n\n".join(f"[{h['source']}]\n{h['text']}" for h in hits)
         except Exception:

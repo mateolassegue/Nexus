@@ -91,16 +91,31 @@ async def embed_texts(
 ) -> Tuple[List[List[float]], str, str]:
     """Calcule de vrais vecteurs d'embeddings via API OpenAI `/v1/embeddings`."""
     ep = _normalize_v1(endpoint_url or settings.embedding_endpoint)
+    if "11434" not in ep and "litellm" in ep:
+        ep = "http://127.0.0.1:11434/v1"
+    ep = ep.replace("://localhost:", "://127.0.0.1:")
     mdl = model or settings.embedding_model
     url = f"{ep}/embeddings"
 
+    candidates = [mdl]
+    if "/" in mdl:
+        candidates.append(mdl.split("/")[-1])
+    for fb in (settings.embedding_model, "bge-m3", "nomic-embed-text:latest"):
+        if fb and fb not in candidates:
+            candidates.append(fb)
+
+    resp = None
     async with httpx.AsyncClient(timeout=timeout_sec, verify=False, trust_env=False) as client:
-        resp = await client.post(url, json={"model": mdl, "input": texts})
-        if resp.status_code == 404 and mdl != settings.embedding_model:
-            mdl = settings.embedding_model
-            resp = await client.post(url, json={"model": mdl, "input": texts})
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code} depuis {url}")
+        for cand in candidates:
+            resp = await client.post(url, json={"model": cand, "input": texts})
+            if resp.status_code == 200:
+                mdl = cand
+                break
+            if resp.status_code != 404:
+                break
+    if resp is None or resp.status_code != 200:
+        code = resp.status_code if resp is not None else 0
+        raise RuntimeError(f"HTTP {code} depuis {url}")
     payload = resp.json()
     items = sorted(payload.get("data", []), key=lambda x: x.get("index", 0))
     vectors = [it.get("embedding", []) for it in items]
