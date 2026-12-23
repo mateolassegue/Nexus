@@ -35,7 +35,7 @@ BOSS_ROUTING_SYSTEM_PROMPT = (
     "en répondant UNIQUEMENT par cet objet JSON compact : {\"target\": \"<id>\"}.\n\n"
     "PRIORITÉ ABSOLUE :\n"
     "1. Si `[Contexte IDE : outils disponibles = ...]` est présent dans le message → choisis TOUJOURS \"agent-coder\".\n"
-    "2. Si la demande mentionne explicitement un enchaînement multi-agents (« enchaîne », « puis fais-la auditer », « multi-agents ») → choisis TOUJOURS \"chain\".\n"
+    "2. Choisis \"chain\" UNIQUEMENT si le texte utilisateur contient explicitement « multi-agents » ou « enchaîne » (ne choisis JAMAIS \"chain\" pour un simple audit de code ou une question unique à un spécialiste).\n"
     "3. Si la demande interroge nos documents internes, archives, procédures, fiches techniques ou contacts sans fournir de code à auditer → choisis \"agent-rag-support\".\n\n"
     "Cibles autorisées (utilise l'identifiant exact) :\n"
     "- \"agent-coder\" : écrire, corriger ou optimiser une fonction ou du code (Python, TS, C/C++, etc.) ou appels d'outils IDE\n"
