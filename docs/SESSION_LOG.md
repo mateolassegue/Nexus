@@ -58,3 +58,4 @@ Toutes les requêtes passent par le **Boss/Orchestrateur** du palier (`backend/a
 - **2026-12-23 07:27 UTC** — Palier **T2** (Portable Bureautique (16 Go RAM), Boss `lfm3:1.7b`) : **100.0/100 (12/12) via Orchestrateur**
 - **2026-12-23 07:31 UTC** — Palier **T1** (Mini / Edge (8 Go RAM), Boss `lfm3:1.7b`) : **100.0/100 (12/12) via Orchestrateur**
 - **2026-12-23 07:36 UTC** — Endurance 100 prompts (`T6`, `P025`) : **21/25 (84.0 %)**, routage Boss **76.0 %**, P50=4.2s
+- **2026-12-23 07:43 UTC** — Endurance 100 prompts (`T6`, `P050`) : **44/50 (88.0 %)**, routage Boss **88.0 %**, P50=5.8s
