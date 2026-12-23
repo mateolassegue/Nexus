@@ -185,6 +185,137 @@
           "notes": []
         }
       ]
+    },
+    "T8": {
+      "tier": "T8",
+      "tier_name": "Station Bi-GPU / 48 – 64 Go",
+      "boss_model": "qwen3.5:9b-q4_K_M",
+      "orchestrated_via_boss": true,
+      "avg": 100.0,
+      "perfect": 12,
+      "total": 12,
+      "results": [
+        {
+          "test": "agent-coder",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-coder@qwen2.5-coder:32b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-coder",
+          "routing_ms": 69681,
+          "score": 100.0,
+          "ms": 140682,
+          "notes": []
+        },
+        {
+          "test": "agent-auditor",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-auditor@deepseek-r1:32b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-auditor",
+          "routing_ms": 23609,
+          "score": 100.0,
+          "ms": 131025,
+          "notes": []
+        },
+        {
+          "test": "agent-devops",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-devops@qwen2.5-coder:32b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-devops",
+          "routing_ms": 9880,
+          "score": 100.0,
+          "ms": 20161,
+          "notes": []
+        },
+        {
+          "test": "agent-rag-support",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-rag-support@mistral-small:24b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-rag-support",
+          "routing_ms": 6334,
+          "score": 100.0,
+          "ms": 56465,
+          "notes": []
+        },
+        {
+          "test": "agent-verifier",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-verifier@deepseek-r1:32b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-verifier",
+          "routing_ms": 6079,
+          "score": 100.0,
+          "ms": 46264,
+          "notes": []
+        },
+        {
+          "test": "agent-sales",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-sales@mistral-small:24b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-sales",
+          "routing_ms": 5808,
+          "score": 100.0,
+          "ms": 18833,
+          "notes": []
+        },
+        {
+          "test": "agent-finance-json",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-finance-json@qwen3:30b-a3b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-finance-json",
+          "routing_ms": 6044,
+          "score": 100.0,
+          "ms": 65768,
+          "notes": []
+        },
+        {
+          "test": "agent-legal",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-legal@mistral-small:24b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-legal",
+          "routing_ms": 20687,
+          "score": 100.0,
+          "ms": 47859,
+          "notes": []
+        },
+        {
+          "test": "agent-erp",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-erp@qwen3:30b-a3b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-erp",
+          "routing_ms": 5831,
+          "score": 100.0,
+          "ms": 14891,
+          "notes": []
+        },
+        {
+          "test": "agent-analyst",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-analyst@qwen3:30b-a3b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-analyst",
+          "routing_ms": 6201,
+          "score": 100.0,
+          "ms": 23011,
+          "notes": []
+        },
+        {
+          "test": "vscode-tool-calling",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-coder@qwen2.5-coder:32b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-coder",
+          "routing_ms": 6319,
+          "score": 100.0,
+          "ms": 80859,
+          "notes": []
+        },
+        {
+          "test": "multi-agent-chain",
+          "model": "boss:qwen3.5:9b-q4_K_M->chain-5d638fe4",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "chain",
+          "routing_ms": 11111,
+          "score": 100.0,
+          "ms": 130540,
+          "notes": []
+        }
+      ]
     }
   }
 }
