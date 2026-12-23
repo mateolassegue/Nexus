@@ -27,6 +27,11 @@ from app.security import (
     log_audit,
     resolve_effective_tenant_id,
 )
+from app.services.boss_router import (
+    maybe_unload_boss_for_specialist,
+    route_request_via_boss,
+    unload_ollama_model_quiet,
+)
 from app.services.chain_runner import execute_chain_real
 from app.services.local_rag import search_tenant_documents
 from app.services.resource_manager import (
@@ -142,6 +147,8 @@ class ChatCompletionRequest(BaseModel):
     response_format: Optional[Dict[str, Any]] = None
     nexus_tier: Optional[str] = None
     nexus_model_override: Optional[str] = None
+    nexus_chain_id: Optional[str] = None
+    nexus_routed_agent: Optional[str] = None
 
 
 class EmbeddingRequest(BaseModel):
@@ -468,6 +475,39 @@ async def openai_chat_completions(
 
     eff_max_tokens = payload.max_completion_tokens or payload.max_tokens or 1024
     has_tools = bool(payload.tools)
+    has_tool_results = any(m.get("role") == "tool" for m in raw_messages)
+
+    # --- ROUTAGE RÉEL PAR L'ORCHESTRATEUR (BOSS) QUAND `model` EST "nexus" / "auto" / "boss" / VIDE ---
+    req_model_raw = (payload.model or "").strip()
+    req_model_low = req_model_raw.lower()
+    active_tier_id = (payload.nexus_tier or "").strip().upper()
+    if not active_tier_id:
+        res_eval = evaluate_resources(db, read_nvidia_gpus(), read_system_ram(), [], [])
+        active_tier_id = res_eval["hardware_tier"]["id"]
+
+    boss_decision: Optional[Dict[str, Any]] = None
+    if req_model_low in ("", "nexus", "nexus-auto", "auto", "boss") and not has_tool_results:
+        if _is_small_talk(prompt) and not payload.stream and not has_tools:
+            boss_decision = None  # Géré par Fast-Path Boss plus bas
+        else:
+            t_names_for_boss = [
+                str((t.get("function") or {}).get("name") or "").strip()
+                for t in (payload.tools or [])
+                if isinstance(t, dict) and (t.get("function") or {}).get("name")
+            ]
+            has_any_chains = (
+                db.query(AgentChain.id)
+                .filter(AgentChain.tenant_id == key_obj.tenant_id)
+                .first()
+                is not None
+            )
+            boss_decision = await route_request_via_boss(
+                prompt=prompt,
+                tier_id=active_tier_id,
+                has_tools=has_tools,
+                tool_names=t_names_for_boss,
+                has_chains=has_any_chains,
+            )
 
     # --- MODE 1 : APPEL D'OUTILS OPENAI (VS Code / Continue / Cline / Cursor / n8n / Agents Outils) ---
     if has_tools:
@@ -478,21 +518,22 @@ async def openai_chat_completions(
         }
         tool_names.discard("")
 
-        # Résout le modèle cible (override > modèle explicite > agent écosystème > Boss actif)
-        req_m = (payload.model or "").strip()
-        eco_agent = get_ecosystem_agent(req_m) if req_m else None
+        # Résout le modèle cible (override > Boss routing > modèle explicite > agent écosystème > Boss actif)
+        req_m = req_model_raw
+        routed_agent_key = (
+            (boss_decision.get("target") if boss_decision else None)
+            or (payload.nexus_routed_agent or "").strip()
+            or (req_m if get_ecosystem_agent(req_m) else ("agent-coder" if has_tool_results else ""))
+        )
+        eco_agent = get_ecosystem_agent(routed_agent_key) if routed_agent_key else None
         if payload.nexus_model_override:
             used_model = payload.nexus_model_override.strip()
         elif req_m and ":" in req_m:
             used_model = req_m
         elif eco_agent:
-            tier_id = (payload.nexus_tier or "").strip().upper()
-            if not tier_id:
-                res_eval = evaluate_resources(db, read_nvidia_gpus(), read_system_ram(), [], [])
-                tier_id = res_eval["hardware_tier"]["id"]
-            used_model = resolve_agent_for_tier(eco_agent, tier_id)["recommended_model"]
+            used_model = resolve_agent_for_tier(eco_agent, active_tier_id)["recommended_model"]
         else:
-            used_model = get_configured_orchestrator() or "qwen3.5:9b-q4_K_M"
+            used_model = (boss_decision.get("boss_model") if boss_decision else None) or get_configured_orchestrator() or "qwen3.5:9b-q4_K_M"
 
         ollama_msgs = normalize_ollama_messages_for_tools(raw_messages)
         if not any(m.get("role") == "system" for m in ollama_msgs):
@@ -522,6 +563,9 @@ async def openai_chat_completions(
                         used_model = boss if (boss and boss in avail) else avail[0]
             except Exception:
                 pass
+
+            if boss_decision and boss_decision.get("boss_model"):
+                await maybe_unload_boss_for_specialist(client, boss_decision["boss_model"], used_model)
 
             ollama_req: Dict[str, Any] = {
                 "model": used_model,
@@ -622,11 +666,15 @@ async def openai_chat_completions(
             latency_ms=latency_ms,
             detail=f"tools={len(tool_names)}, calls={len(tool_calls)}",
         )
-        return {
+        resp_tool_obj: Dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
             "object": "chat.completion",
             "created": int(time.time()),
-            "model": used_model,
+            "model": (
+                f"boss:{boss_decision['boss_model']}->{routed_agent_key or 'direct'}@{used_model}"
+                if boss_decision
+                else used_model
+            ),
             "choices": [
                 {
                     "index": 0,
@@ -640,15 +688,27 @@ async def openai_chat_completions(
                 "total_tokens": tok_in + tok_out,
             },
         }
+        if boss_decision:
+            resp_tool_obj["nexus_orchestration"] = {
+                "boss_model": boss_decision["boss_model"],
+                "routed_to": routed_agent_key or "direct",
+                "specialist_model": used_model,
+                "routing_ms": boss_decision["routing_ms"],
+                "reason": boss_decision.get("reason", ""),
+                "tier": active_tier_id,
+            }
+        return resp_tool_obj
 
-    # --- MODE 2 : AGENT SPÉCIALISÉ DE LA BIBLIOTHÈQUE ÉCOSYSTÈME (`model: "agent-..."`) ---
-    req_model_clean = (payload.model or "").strip()
-    eco_agent_direct = get_ecosystem_agent(req_model_clean) if req_model_clean else None
+    # --- MODE 2 : AGENT SPÉCIALISÉ DE LA BIBLIOTHÈQUE ÉCOSYSTÈME (`model: "agent-..."` OU ROUTÉ PAR LE BOSS) ---
+    req_model_clean = req_model_raw
+    boss_routed_key = boss_decision["target"] if (boss_decision and boss_decision.get("target") not in ("chain", "direct")) else ""
+    eco_agent_direct = (
+        get_ecosystem_agent(boss_routed_key)
+        if boss_routed_key
+        else (get_ecosystem_agent(req_model_clean) if req_model_clean else None)
+    )
     if eco_agent_direct is not None:
-        tier_id = (payload.nexus_tier or "").strip().upper()
-        if not tier_id:
-            res_eval = evaluate_resources(db, read_nvidia_gpus(), read_system_ram(), [], [])
-            tier_id = res_eval["hardware_tier"]["id"]
+        tier_id = active_tier_id
         resolved_ag = resolve_agent_for_tier(eco_agent_direct, tier_id)
         used_model = (payload.nexus_model_override or resolved_ag["recommended_model"]).strip()
 
@@ -685,6 +745,9 @@ async def openai_chat_completions(
                 if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
                     boss = get_configured_orchestrator()
                     used_model = boss if (boss and boss in avail) else avail[0]
+
+                if boss_decision and boss_decision.get("boss_model"):
+                    await maybe_unload_boss_for_specialist(client, boss_decision["boss_model"], used_model)
 
                 chat_req: Dict[str, Any] = {
                     "model": used_model,
@@ -729,16 +792,9 @@ async def openai_chat_completions(
                                 content = fixed
 
                 # Relais VRAM : décharge les modèles spécialistes hors Boss après appel direct pour libérer la VRAM/RAM
-                boss_now = (get_configured_orchestrator() or "").strip()
+                boss_now = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
                 if used_model != boss_now:
-                    try:
-                        await client.post(
-                            "http://127.0.0.1:11434/api/generate",
-                            json={"model": used_model, "prompt": "", "stream": False, "keep_alive": 0},
-                            timeout=10.0,
-                        )
-                    except Exception:
-                        pass
+                    await unload_ollama_model_quiet(client, used_model)
         except HTTPException:
             raise
         except httpx.TimeoutException:
@@ -763,11 +819,15 @@ async def openai_chat_completions(
             latency_ms=latency_ms,
             detail=f"agent={eco_agent_direct['key']}, model={used_model}, tier={tier_id}",
         )
-        return {
+        resp_agent_obj: Dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
             "object": "chat.completion",
             "created": int(time.time()),
-            "model": f"{eco_agent_direct['key']}@{used_model}",
+            "model": (
+                f"boss:{boss_decision['boss_model']}->{eco_agent_direct['key']}@{used_model}"
+                if boss_decision
+                else f"{eco_agent_direct['key']}@{used_model}"
+            ),
             "choices": [
                 {
                     "index": 0,
@@ -781,6 +841,16 @@ async def openai_chat_completions(
                 "total_tokens": tok_in + tok_out,
             },
         }
+        if boss_decision:
+            resp_agent_obj["nexus_orchestration"] = {
+                "boss_model": boss_decision["boss_model"],
+                "routed_to": eco_agent_direct["key"],
+                "specialist_model": used_model,
+                "routing_ms": boss_decision["routing_ms"],
+                "reason": boss_decision.get("reason", ""),
+                "tier": tier_id,
+            }
+        return resp_agent_obj
 
     chains = (
         db.query(AgentChain)
@@ -923,9 +993,18 @@ async def openai_chat_completions(
         except Exception:
             pass
 
-    # Si le client demande explicitement une chaîne Nexus OU `model: "nexus"` (routage auto multi-agents)
+    # Si le client demande explicitement une chaîne Nexus OU le Boss a décidé `target == "chain"`
     matched_chain: Optional[AgentChain] = None
-    if payload.model:
+    if payload.nexus_chain_id and chains:
+        for ch in chains:
+            if ch.id == payload.nexus_chain_id:
+                matched_chain = ch
+                break
+    if matched_chain is None and boss_decision is not None:
+        if boss_decision.get("target") == "chain" and target_chain is not None and not payload.stream:
+            matched_chain = target_chain
+        # Si le Boss a décidé "direct", on laisse matched_chain = None pour réponse directe par le Boss !
+    elif matched_chain is None and payload.model:
         req_m = payload.model.strip().lower()
         for ch in chains:
             if ch.id.lower() == req_m or ch.name.lower() == req_m:
@@ -933,10 +1012,13 @@ async def openai_chat_completions(
                 break
         if matched_chain is None and req_m in ("nexus", "nexus-auto", "auto") and target_chain is not None and not payload.stream:
             matched_chain = target_chain
-    elif target_chain is not None and not payload.stream:
+    elif matched_chain is None and target_chain is not None and not payload.stream:
         matched_chain = target_chain
 
     if matched_chain is not None:
+        if boss_decision and boss_decision.get("boss_model"):
+            async with httpx.AsyncClient(timeout=15.0, verify=False, trust_env=False) as _cl:
+                await unload_ollama_model_quiet(_cl, boss_decision["boss_model"])
         enriched_prompt = (
             f"{prompt}\n\nContexte Salle d'archives :\n{rag_ctx}" if rag_ctx else prompt
         )
@@ -948,7 +1030,11 @@ async def openai_chat_completions(
         )
         content = result.get("final_output") or ""
         total_tokens = int(result.get("total_tokens") or 0)
-        used_model = matched_chain.id
+        used_model = (
+            f"boss:{boss_decision['boss_model']}->{matched_chain.id}"
+            if boss_decision
+            else matched_chain.id
+        )
         ok_status = result.get("run_status") == "completed"
     else:
         # Mode Assistant Nexus direct (multi-tours avec mémoire complète + streaming SSE compatible VS Code)
@@ -967,7 +1053,11 @@ async def openai_chat_completions(
         used_model = (
             payload.model.strip()
             if payload.model and ":" in payload.model
-            else (get_configured_orchestrator() or "qwen3.5:4b")
+            else (
+                (boss_decision.get("boss_model") if boss_decision else None)
+                or get_configured_orchestrator()
+                or "qwen3.5:4b"
+            )
         )
         ollama_messages = [{"role": "system", "content": sys_prompt}] + [
             {"role": m["role"], "content": m["content"]}
@@ -1066,7 +1156,7 @@ async def openai_chat_completions(
         detail=f"Appel /v1/chat/completions → {used_model} ({total_tokens} tokens)",
     )
 
-    return {
+    resp_final: Dict[str, Any] = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
         "object": "chat.completion",
         "created": int(time.time()),
@@ -1084,3 +1174,13 @@ async def openai_chat_completions(
             "total_tokens": max(1, total_tokens),
         },
     }
+    if boss_decision:
+        resp_final["nexus_orchestration"] = {
+            "boss_model": boss_decision["boss_model"],
+            "routed_to": "chain" if matched_chain is not None else "direct",
+            "chain_id": matched_chain.id if matched_chain is not None else None,
+            "routing_ms": boss_decision["routing_ms"],
+            "reason": boss_decision.get("reason", ""),
+            "tier": active_tier_id,
+        }
+    return resp_final

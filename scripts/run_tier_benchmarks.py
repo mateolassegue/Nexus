@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Benchmark reproductible par palier matériel Nexus (T10 → T1) via API OpenAI /v1.
+"""Benchmark reproductible par palier matériel Nexus (T10 → T1) via l'Orchestrateur (Boss).
 
-Exécute les 12 tests par palier :
-- 10 agents spécialisés de l'écosystème (`agent-coder`, ..., `agent-analyst`)
-- `vscode-tool-calling` (cycle OpenAI tool_calls + role:tool sur `agent-coder@TX`)
-- `multi-agent-chain` (chaîne réelle 2 agents exécutée via `/v1/chat/completions`)
+TOUTES les 12 requêtes passent par `POST /v1/chat/completions` avec `model: "nexus"` :
+1. Le modèle **Boss** du palier (`boss_model`) analyse la requête en JSON strict et route
+   réellement vers le bon spécialiste (`agent-coder`, ..., `agent-analyst`) ou vers la chaîne
+   multi-agents (`chain`).
+2. Le spécialiste du palier s'exécute avec relais VRAM, garde-fous skills et strip `<think>`.
+3. `vscode-tool-calling` passe aussi par `model: "nexus"` (Boss → `agent-coder` → `tool_calls` → `role: "tool"`).
+4. `multi-agent-chain` passe par `model: "nexus"` (Boss → `chain` → 2 agents Codeur → Auditeur).
 
 Met à jour `backend/app/data/benchmark_results.json` et `docs/SESSION_LOG.md`,
 puis commit + push automatiquement sur GitHub après chaque palier validé.
@@ -95,41 +98,48 @@ def login_and_create_inbound_key(client: httpx.Client) -> Tuple[str, str]:
         raise RuntimeError(f"Login Nexus échoué: HTTP {r.status_code} {r.text}")
     r_key = client.post(
         f"{NEXUS_URL}/api/inbound-keys",
-        json={"label": f"bench-{int(time.time())}", "scope": "Chaînes + Orchestrateur"},
+        json={"label": f"bench-boss-{int(time.time())}", "scope": "Chaînes + Orchestrateur"},
     )
     if r_key.status_code not in (200, 201):
         raise RuntimeError(f"Création clé entrante échouée: HTTP {r_key.status_code} {r_key.text}")
-    api_key = r_key.json()["api_key"]
-    return api_key, "tenant-alpha"
+    return r_key.json()["api_key"], "tenant-alpha"
 
 
-def set_boss_model(client: httpx.Client, boss_model: str) -> None:
-    # Met à jour la politique locale si disponible (optionnel)
-    try:
-        client.put(
-            f"{NEXUS_URL}/api/cluster/orchestrator",
-            json={"model": boss_model},
-            timeout=10.0,
-        )
-    except Exception:
-        pass
-
-
-def score_agent_response(agent: Dict[str, Any], expected_model: str, resp_json: Dict[str, Any]) -> Tuple[float, List[str]]:
+def score_orchestrated_agent(
+    agent: Dict[str, Any],
+    expected_boss: str,
+    expected_model: str,
+    resp_json: Dict[str, Any],
+) -> Tuple[float, List[str], Dict[str, Any]]:
     notes: List[str] = []
     score = 100.0
     choices = resp_json.get("choices") or []
     content = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
-    actual_model = resp_json.get("model") or ""
+    orch = resp_json.get("nexus_orchestration") or {}
 
     if not content:
-        return 0.0, ["Réponse vide"]
+        return 0.0, ["Réponse vide"], orch
 
-    expected_tag = f"{agent['key']}@{expected_model}"
-    if actual_model != expected_tag and not actual_model.startswith(f"{expected_tag}:"):
-        notes.append(f"Modèle inattendu: {actual_model} != {expected_tag}")
-        score -= 25.0
+    # 1. Vérification stricte du passage par l'Orchestrateur (Boss)
+    actual_boss = (orch.get("boss_model") or "").strip()
+    routed_to = (orch.get("routed_to") or "").strip()
+    spec_model = (orch.get("specialist_model") or "").strip()
 
+    if not actual_boss:
+        notes.append("Pas passé par le Boss (nexus_orchestration absent)")
+        score -= 40.0
+    elif actual_boss != expected_boss and not actual_boss.startswith(f"{expected_boss}:"):
+        notes.append(f"Boss inattendu: {actual_boss} != {expected_boss}")
+        score -= 20.0
+
+    if routed_to != agent["key"]:
+        notes.append(f"Routage Boss incorrect: {routed_to} != {agent['key']} (raison: {orch.get('reason', '')})")
+        score -= 30.0
+    elif spec_model != expected_model and not spec_model.startswith(f"{expected_model}:"):
+        notes.append(f"Modèle spécialiste inattendu: {spec_model} != {expected_model}")
+        score -= 20.0
+
+    # 2. Vérification qualité de la réponse
     if "<think>" in content.lower() or "</think>" in content.lower():
         notes.append("Fuite balise <think>")
         score -= 15.0
@@ -178,10 +188,10 @@ def score_agent_response(agent: Dict[str, Any], expected_model: str, resp_json: 
             notes.append(f"AST Python invalide: {ast_err}")
             score -= 30.0
 
-    return max(0.0, round(score, 1)), notes
+    return max(0.0, round(score, 1)), notes, orch
 
 
-def test_vscode_tool_calling(api_key: str, tier_id: str) -> Dict[str, Any]:
+def test_vscode_tool_calling_via_boss(api_key: str, tier_id: str, expected_boss: str) -> Dict[str, Any]:
     headers = {"Authorization": f"Bearer {api_key}"}
     tools = [
         {
@@ -202,13 +212,16 @@ def test_vscode_tool_calling(api_key: str, tier_id: str) -> Dict[str, Any]:
     t0 = time.perf_counter()
     notes: List[str] = []
     score = 100.0
+    orch: Dict[str, Any] = {}
+    returned_model = f"boss:{expected_boss}->agent-coder@{tier_id}"
+
     try:
         with httpx.Client(timeout=420.0) as c:
             r1 = c.post(
                 f"{NEXUS_URL}/v1/chat/completions",
                 headers=headers,
                 json={
-                    "model": "agent-coder",
+                    "model": "nexus",
                     "nexus_tier": tier_id,
                     "messages": [
                         {
@@ -224,12 +237,24 @@ def test_vscode_tool_calling(api_key: str, tier_id: str) -> Dict[str, Any]:
             if r1.status_code != 200:
                 return {
                     "test": "vscode-tool-calling",
-                    "model": f"agent-coder@{tier_id}",
+                    "model": returned_model,
+                    "boss_model": expected_boss,
+                    "routed_to": "",
+                    "routing_ms": 0,
                     "score": 0.0,
                     "ms": int((time.perf_counter() - t0) * 1000),
                     "notes": [f"HTTP {r1.status_code}: {r1.text[:160]}"],
                 }
             d1 = r1.json()
+            returned_model = d1.get("model") or returned_model
+            orch = d1.get("nexus_orchestration") or {}
+            if not orch.get("boss_model"):
+                notes.append("Pas passé par le Boss")
+                score -= 30.0
+            if orch.get("routed_to") != "agent-coder":
+                notes.append(f"Routage Boss tool-call inattendu: {orch.get('routed_to')}")
+                score -= 20.0
+
             ch1 = (d1.get("choices") or [{}])[0]
             msg1 = ch1.get("message") or {}
             tcs = msg1.get("tool_calls") or []
@@ -251,13 +276,13 @@ def test_vscode_tool_calling(api_key: str, tier_id: str) -> Dict[str, Any]:
                     notes.append(f"Arguments tool_call JSON invalides: {exc}")
                     score -= 20.0
 
-                # Tour 2 : renvoi du résultat outil
                 r2 = c.post(
                     f"{NEXUS_URL}/v1/chat/completions",
                     headers=headers,
                     json={
-                        "model": "agent-coder",
+                        "model": "nexus",
                         "nexus_tier": tier_id,
+                        "nexus_routed_agent": orch.get("routed_to") or "agent-coder",
                         "messages": [
                             {
                                 "role": "user",
@@ -290,14 +315,22 @@ def test_vscode_tool_calling(api_key: str, tier_id: str) -> Dict[str, Any]:
 
     return {
         "test": "vscode-tool-calling",
-        "model": f"agent-coder@{tier_id}",
+        "model": returned_model,
+        "boss_model": orch.get("boss_model") or expected_boss,
+        "routed_to": orch.get("routed_to") or "",
+        "routing_ms": orch.get("routing_ms", 0),
         "score": max(0.0, round(score, 1)),
         "ms": int((time.perf_counter() - t0) * 1000),
         "notes": notes,
     }
 
 
-def test_multi_agent_chain(auth_client: httpx.Client, api_key: str, tier_id: str) -> Dict[str, Any]:
+def test_multi_agent_chain_via_boss(
+    auth_client: httpx.Client,
+    api_key: str,
+    tier_id: str,
+    expected_boss: str,
+) -> Dict[str, Any]:
     coder = resolve_agent_for_tier(next(a for a in ECOSYSTEM_AGENTS if a["key"] == "agent-coder"), tier_id)
     auditor = resolve_agent_for_tier(next(a for a in ECOSYSTEM_AGENTS if a["key"] == "agent-auditor"), tier_id)
 
@@ -366,6 +399,9 @@ def test_multi_agent_chain(auth_client: httpx.Client, api_key: str, tier_id: str
         return {
             "test": "multi-agent-chain",
             "model": f"chain-err-{tier_id}",
+            "boss_model": expected_boss,
+            "routed_to": "",
+            "routing_ms": 0,
             "score": 0.0,
             "ms": 0,
             "notes": [f"Création chaîne échouée: HTTP {r_create.status_code} {r_create.text[:160]}"],
@@ -375,17 +411,26 @@ def test_multi_agent_chain(auth_client: httpx.Client, api_key: str, tier_id: str
     t0 = time.perf_counter()
     notes: List[str] = []
     score = 100.0
+    orch: Dict[str, Any] = {}
+    returned_model = f"boss:{expected_boss}->{chain_id}"
+
     try:
         with httpx.Client(timeout=600.0) as c:
             r = c.post(
                 f"{NEXUS_URL}/v1/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}"},
                 json={
-                    "model": chain_id,
+                    "model": "nexus",
+                    "nexus_tier": tier_id,
+                    "nexus_chain_id": chain_id,
                     "messages": [
                         {
                             "role": "user",
-                            "content": "Écris une fonction Python `get_user(cursor, email)` qui lit un utilisateur dans la table `users` en évitant toute injection SQL.",
+                            "content": (
+                                "Enchaîne en multi-agents : d'abord écris une fonction Python "
+                                "`get_user(cursor, email)` qui lit un utilisateur dans la table `users` "
+                                "en évitant toute injection SQL, puis fais-la auditer par l'auditeur sécurité."
+                            ),
                         }
                     ],
                     "max_tokens": 768,
@@ -396,6 +441,15 @@ def test_multi_agent_chain(auth_client: httpx.Client, api_key: str, tier_id: str
                 notes.append(f"HTTP {r.status_code}: {r.text[:160]}")
             else:
                 data = r.json()
+                returned_model = data.get("model") or returned_model
+                orch = data.get("nexus_orchestration") or {}
+                if not orch.get("boss_model"):
+                    notes.append("Pas passé par le Boss")
+                    score -= 30.0
+                if orch.get("routed_to") != "chain":
+                    notes.append(f"Boss n'a pas routé vers chain: {orch.get('routed_to')}")
+                    score -= 30.0
+
                 ans = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
                 if not ans.strip():
                     score = 0.0
@@ -417,7 +471,10 @@ def test_multi_agent_chain(auth_client: httpx.Client, api_key: str, tier_id: str
 
     return {
         "test": "multi-agent-chain",
-        "model": chain_id,
+        "model": returned_model,
+        "boss_model": orch.get("boss_model") or expected_boss,
+        "routed_to": orch.get("routed_to") or "",
+        "routing_ms": orch.get("routing_ms", 0),
         "score": max(0.0, round(score, 1)),
         "ms": int((time.perf_counter() - t0) * 1000),
         "notes": notes,
@@ -430,7 +487,6 @@ def save_benchmark_result(tier_id: str, tier_data: Dict[str, Any]) -> None:
     else:
         data = {"tiers": {}}
     data.setdefault("tiers", {})[tier_id] = tier_data
-    # Conserve l'ordre T10 -> T1
     order = [f"T{i}" for i in range(10, 0, -1)]
     ordered_tiers = {k: data["tiers"][k] for k in order if k in data["tiers"]}
     for k, v in data["tiers"].items():
@@ -450,31 +506,32 @@ def update_session_log(tier_id: str, tier_data: Dict[str, Any], commit_note: str
         tid = t["id"]
         if tid in tiers:
             td = tiers[tid]
-            st = "✅ Validé" if td["avg"] == 100.0 and td["perfect"] == td["total"] else "⚠️ Partiel"
+            is_boss = bool(td.get("orchestrated_via_boss"))
+            mode_tag = f"Boss `{td.get('boss_model', t['boss_model'])}`" if is_boss else "Direct (à re-valider via Boss)"
+            st = "✅ Validé" if (td["avg"] == 100.0 and td["perfect"] == td["total"] and is_boss) else ("🔄 Direct 100%" if td["avg"] == 100.0 else "⚠️ Partiel")
             dur_s = sum(r.get("ms", 0) for r in td.get("results", [])) / 1000.0
             rows.append(
-                f"| **{tid}** | {t['name']} | {st} | {td['avg']:.1f} / 100 | {td['perfect']} / {td['total']} | {dur_s:.0f} s |"
+                f"| **{tid}** | {t['name']} | {mode_tag} | {st} | {td['avg']:.1f} / 100 | {td['perfect']} / {td['total']} | {dur_s:.0f} s |"
             )
         else:
-            rows.append(f"| **{tid}** | {t['name']} | ⏳ À lancer | — | 0 / 12 | — |")
+            rows.append(f"| **{tid}** | {t['name']} | Boss `{t['boss_model']}` | ⏳ À lancer | — | 0 / 12 | — |")
 
     table = (
-        "| Palier | Classe matérielle | Statut | Score | Tests | Durée |\n"
-        "| :--- | :--- | :--- | :---: | :---: | :---: |\n"
+        "| Palier | Classe matérielle | Mode | Statut | Score | Tests | Durée |\n"
+        "| :--- | :--- | :--- | :--- | :---: | :---: | :---: |\n"
         + "\n".join(rows)
     )
 
     if SESSION_LOG.exists():
         old = SESSION_LOG.read_text(encoding="utf-8")
-        # Extrait la section Historique existante si présente
         marker = "## Historique de la conversation"
         hist = old[old.index(marker):] if marker in old else f"{marker}\n"
     else:
         hist = "## Historique de la conversation\n"
 
     summary_line = (
-        f"- **{now_str}** — Palier **{tier_id}** ({tier_data['tier_name']}) : "
-        f"**{tier_data['avg']:.1f}/100 ({tier_data['perfect']}/{tier_data['total']})**"
+        f"- **{now_str}** — Palier **{tier_id}** ({tier_data['tier_name']}, Boss `{tier_data.get('boss_model', '')}`) : "
+        f"**{tier_data['avg']:.1f}/100 ({tier_data['perfect']}/{tier_data['total']}) via Orchestrateur**"
     )
     if commit_note:
         summary_line += f" — {commit_note}"
@@ -489,10 +546,11 @@ def update_session_log(tier_id: str, tier_data: Dict[str, Any], commit_note: str
         "## État global des 10 classes matérielles (T10 → T1)\n\n"
         f"{table}\n\n"
         "---\n\n"
-        "## Méthode de validation par palier (12 tests via API OpenAI `/v1/chat/completions`)\n\n"
-        "1. **10 agents spécialisés** (`agent-coder` → `agent-analyst`) appelés via `POST /v1/chat/completions` avec `nexus_tier=\"TX\"`.\n"
-        "2. **`vscode-tool-calling`** : cycle complet `tool_calls` + `role: \"tool\"` sur `agent-coder@TX`.\n"
-        "3. **`multi-agent-chain`** : chaîne réelle 2 agents (Codeur → Auditeur) avec les modèles du palier `TX`.\n"
+        "## Méthode de validation par palier (12 tests orchestrés via `model=\"nexus\"`)\n\n"
+        "Toutes les requêtes passent par le **Boss/Orchestrateur** du palier (`backend/app/services/boss_router.py`) :\n"
+        "1. **10 agents spécialisés** : `POST /v1/chat/completions` avec `model=\"nexus\"`, `nexus_tier=\"TX\"` → le Boss décide en JSON vers quel agent déléguer, puis le spécialiste s'exécute avec relais VRAM & garde-fous.\n"
+        "2. **`vscode-tool-calling`** : `model=\"nexus\"` + `tools=[read_file]` → Boss → `agent-coder` → cycle `tool_calls` + `role: \"tool\"`.\n"
+        "3. **`multi-agent-chain`** : `model=\"nexus\"` sur demande multi-étapes → Boss → `chain` (Codeur → Auditeur).\n"
         "4. **Sauvegarde GitHub immédiate** après chaque palier (`benchmark_results.json` + `docs/SESSION_LOG.md`).\n\n"
         "---\n\n"
         f"{hist}"
@@ -502,12 +560,10 @@ def update_session_log(tier_id: str, tier_data: Dict[str, Any], commit_note: str
 
 def git_commit_and_push(tier_id: str, tier_data: Dict[str, Any]) -> None:
     msg = (
-        f"chore(bench): validate Tier {tier_id} "
-        f"({tier_data['avg']:.1f}/100, {tier_data['perfect']}/{tier_data['total']} via OpenAI /v1 API)"
+        f"chore(bench): validate Tier {tier_id} via Boss {tier_data['boss_model']} "
+        f"({tier_data['avg']:.1f}/100, {tier_data['perfect']}/{tier_data['total']} via OpenAI /v1)"
     )
     subprocess.run(["git", "-C", str(REPO_ROOT), "add", str(BENCH_FILE), str(SESSION_LOG)], check=True)
-    # Ajoute aussi le script s'il est modifié
-    subprocess.run(["git", "-C", str(REPO_ROOT), "add", "scripts/run_tier_benchmarks.py"], check=False)
     diff = subprocess.run(["git", "-C", str(REPO_ROOT), "diff", "--cached", "--quiet"])
     if diff.returncode != 0:
         subprocess.run(["git", "-C", str(REPO_ROOT), "commit", "-m", msg], check=True)
@@ -517,17 +573,14 @@ def git_commit_and_push(tier_id: str, tier_data: Dict[str, Any]) -> None:
 
 def run_tier(tier_id: str, push: bool = True, push_partial: bool = False) -> Dict[str, Any]:
     tier_cfg = TIERS_BY_ID[tier_id]
-    print(f"\n{'=' * 66}\n▶ BENCHMARK PALIER {tier_id} — {tier_cfg['name']}\n{'=' * 66}", flush=True)
+    boss = tier_cfg["boss_model"]
+    print(f"\n{'=' * 72}\n▶ BENCHMARK PALIER {tier_id} — {tier_cfg['name']} (Boss: {boss})\n{'=' * 72}", flush=True)
 
-    # 1. Préparer les modèles Ollama du palier
-    needed_models: List[str] = []
+    needed_models: List[str] = [boss]
     for ag in ECOSYSTEM_AGENTS:
         m = resolve_agent_for_tier(ag, tier_id)["recommended_model"]
         if m not in needed_models:
             needed_models.append(m)
-    boss = tier_cfg["boss_model"]
-    if boss not in needed_models:
-        needed_models.append(boss)
     emb = "nomic-embed-text:latest"
     if emb not in needed_models:
         needed_models.append(emb)
@@ -539,12 +592,10 @@ def run_tier(tier_id: str, push: bool = True, push_partial: bool = False) -> Dic
 
     auth_client = httpx.Client(timeout=30.0)
     api_key, _ = login_and_create_inbound_key(auth_client)
-    set_boss_model(auth_client, boss)
     headers = {"Authorization": f"Bearer {api_key}"}
 
     results: List[Dict[str, Any]] = []
 
-    # 2. 10 agents spécialisés
     with httpx.Client(timeout=450.0) as c:
         for ag in ECOSYSTEM_AGENTS:
             resolved = resolve_agent_for_tier(ag, tier_id)
@@ -552,13 +603,14 @@ def run_tier(tier_id: str, push: bool = True, push_partial: bool = False) -> Dic
             t0 = time.perf_counter()
             notes: List[str] = []
             score = 0.0
-            returned_model = f"{ag['key']}@{expected_model}"
+            orch: Dict[str, Any] = {}
+            returned_model = f"boss:{boss}->{ag['key']}@{expected_model}"
             try:
                 r = c.post(
                     f"{NEXUS_URL}/v1/chat/completions",
                     headers=headers,
                     json={
-                        "model": ag["key"],
+                        "model": "nexus",
                         "nexus_tier": tier_id,
                         "messages": [{"role": "user", "content": ag["benchmark_prompt"]}],
                         "max_tokens": 768,
@@ -569,7 +621,7 @@ def run_tier(tier_id: str, push: bool = True, push_partial: bool = False) -> Dic
                 else:
                     rj = r.json()
                     returned_model = rj.get("model") or returned_model
-                    score, notes = score_agent_response(ag, expected_model, rj)
+                    score, notes, orch = score_orchestrated_agent(ag, boss, expected_model, rj)
             except Exception as exc:
                 notes = [f"Exception: {type(exc).__name__}: {exc}"]
 
@@ -577,24 +629,35 @@ def run_tier(tier_id: str, push: bool = True, push_partial: bool = False) -> Dic
             results.append({
                 "test": ag["key"],
                 "model": returned_model,
+                "boss_model": orch.get("boss_model") or boss,
+                "routed_to": orch.get("routed_to") or "",
+                "routing_ms": orch.get("routing_ms", 0),
                 "score": score,
                 "ms": ms,
                 "notes": notes,
             })
             mark = "✅" if score == 100.0 else "❌"
-            print(f"  {mark} {ag['key']:<20} ({returned_model:<38}) {score:5.1f}/100  {ms/1000:5.1f}s  {notes or ''}", flush=True)
+            rm = orch.get("routing_ms", 0) / 1000.0
+            print(
+                f"  {mark} {ag['key']:<19} Boss→{orch.get('routed_to','?'):<19} ({rm:4.1f}s) | {score:5.1f}/100  {ms/1000:5.1f}s  {notes or ''}",
+                flush=True,
+            )
 
-    # 3. vscode-tool-calling
-    tc_res = test_vscode_tool_calling(api_key, tier_id)
+    tc_res = test_vscode_tool_calling_via_boss(api_key, tier_id, boss)
     results.append(tc_res)
     mark = "✅" if tc_res["score"] == 100.0 else "❌"
-    print(f"  {mark} {'vscode-tool-calling':<20} ({tc_res['model']:<38}) {tc_res['score']:5.1f}/100  {tc_res['ms']/1000:5.1f}s  {tc_res['notes'] or ''}", flush=True)
+    print(
+        f"  {mark} {'vscode-tool-calling':<19} Boss→{tc_res['routed_to']:<19} ({tc_res['routing_ms']/1000:4.1f}s) | {tc_res['score']:5.1f}/100  {tc_res['ms']/1000:5.1f}s  {tc_res['notes'] or ''}",
+        flush=True,
+    )
 
-    # 4. multi-agent-chain
-    ch_res = test_multi_agent_chain(auth_client, api_key, tier_id)
+    ch_res = test_multi_agent_chain_via_boss(auth_client, api_key, tier_id, boss)
     results.append(ch_res)
     mark = "✅" if ch_res["score"] == 100.0 else "❌"
-    print(f"  {mark} {'multi-agent-chain':<20} ({ch_res['model']:<38}) {ch_res['score']:5.1f}/100  {ch_res['ms']/1000:5.1f}s  {ch_res['notes'] or ''}", flush=True)
+    print(
+        f"  {mark} {'multi-agent-chain':<19} Boss→{ch_res['routed_to']:<19} ({ch_res['routing_ms']/1000:4.1f}s) | {ch_res['score']:5.1f}/100  {ch_res['ms']/1000:5.1f}s  {ch_res['notes'] or ''}",
+        flush=True,
+    )
 
     auth_client.close()
     unload_all_models()
@@ -604,13 +667,15 @@ def run_tier(tier_id: str, push: bool = True, push_partial: bool = False) -> Dic
     tier_data = {
         "tier": tier_id,
         "tier_name": tier_cfg["name"],
+        "boss_model": boss,
+        "orchestrated_via_boss": True,
         "avg": avg,
         "perfect": perfect,
         "total": len(results),
         "results": results,
     }
 
-    print(f"\n==> RÉSUMÉ {tier_id}: {avg}/100 ({perfect}/{len(results)} parfaits)", flush=True)
+    print(f"\n==> RÉSUMÉ {tier_id} (via Boss {boss}): {avg}/100 ({perfect}/{len(results)} parfaits)", flush=True)
 
     if avg == 100.0 or push_partial:
         save_benchmark_result(tier_id, tier_data)
