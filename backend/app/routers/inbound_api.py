@@ -538,13 +538,13 @@ async def openai_chat_completions(
         ollama_msgs = normalize_ollama_messages_for_tools(raw_messages)
         if not any(m.get("role") == "system" for m in ollama_msgs):
             tool_sys = (
-                eco_agent["system_prompt"]
-                if eco_agent
-                else (
-                    "Tu es Nexus, un assistant ingénieur IA local compatible VS Code et outils externes. "
-                    "Quand un outil fourni peut lire, chercher, modifier ou tester, appelle-le avec des arguments JSON exacts. "
-                    "Dès que tu disposes des résultats d'outils suffisants, réponds de façon claire, précise et concise en français."
-                )
+                "Tu es Nexus, un assistant ingénieur IA local compatible VS Code et outils externes. "
+                "RÈGLE IMPÉRATIVE : quand un outil fourni dans `tools` permet de lire, chercher, modifier ou tester, "
+                "tu DOIS appeler cet outil avec des arguments JSON exacts AVANT de répondre "
+                "(via `tool_calls` natif ou, à défaut, en renvoyant UNIQUEMENT l'objet JSON "
+                "{\"name\": \"<nom_outil>\", \"arguments\": {...}}). "
+                "Ne devine jamais le contenu d'un fichier sans appeler l'outil. "
+                "Dès que tu disposes des résultats d'outils (`role: tool`), réponds de façon claire, précise et concise en français."
             )
             ollama_msgs = [{"role": "system", "content": tool_sys}] + ollama_msgs
 
