@@ -67,3 +67,4 @@ Toutes les requêtes passent par le **Boss/Orchestrateur** du palier (`backend/a
 - **2026-12-23 09:39 UTC** — Endurance 100 prompts (`T6`, `P025`) : **25/25 (100.0 %)**, routage Boss **96.0 %**, P50=2.8s
 - **2026-12-23 09:46 UTC** — Endurance 100 prompts (`T6`, `P050`) : **50/50 (100.0 %)**, routage Boss **98.0 %**, P50=3.2s
 - **2026-12-23 09:54 UTC** — Endurance 100 prompts (`T6`, `P075`) : **73/75 (97.3 %)**, routage Boss **98.7 %**, P50=3.9s
+- **2026-12-23 10:07 UTC** — Endurance 100 prompts (`T6`, `P100-FINAL`) : **98/100 (98.0 %)**, routage Boss **99.0 %**, P50=9.8s
