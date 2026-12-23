@@ -13,6 +13,7 @@ décharge temporairement le Boss avant de charger le spécialiste lourd.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -31,11 +32,11 @@ VALID_TARGETS = VALID_AGENT_KEYS | {"chain", "direct"}
 
 BOSS_ROUTING_SYSTEM_PROMPT = (
     "Tu es l'Orchestrateur (Boss) de Nexus. Analyse la demande utilisateur et choisis UNE seule cible "
-    "en répondant UNIQUEMENT par un objet JSON strict : {\"target\": \"<id>\", \"reason\": \"<court>\"}.\n\n"
+    "en répondant UNIQUEMENT par cet objet JSON compact : {\"target\": \"<id>\"}.\n\n"
     "PRIORITÉ ABSOLUE :\n"
     "1. Si `[Contexte IDE : outils disponibles = ...]` est présent dans le message → choisis TOUJOURS \"agent-coder\".\n"
     "2. Si la demande mentionne explicitement un enchaînement multi-agents (« enchaîne », « puis fais-la auditer », « multi-agents ») → choisis TOUJOURS \"chain\".\n\n"
-    "Cibles autorisées :\n"
+    "Cibles autorisées (utilise l'identifiant exact) :\n"
     "- \"agent-coder\" : écrire, corriger ou optimiser une fonction ou du code (Python, TS, C/C++, etc.) ou appels d'outils IDE\n"
     "- \"agent-auditor\" : auditer une ligne/extrait de code pour trouver une faille sécurité OWASP / injection SQL\n"
     "- \"agent-devops\" : commande shell Linux, port TCP, Docker, Dockerfile, réseau, SRE (sans outil IDE)\n"
@@ -48,8 +49,24 @@ BOSS_ROUTING_SYSTEM_PROMPT = (
     "- \"agent-analyst\" : synthétiser une réunion ou un rapport en Décisions / Actions / Risques\n"
     "- \"chain\" : demande explicitement multi-étapes (ex. écrire du code PUIS le faire auditer, ou mention de chaîne multi-agents)\n"
     "- \"direct\" : salutation simple ou question conversationnelle générale sans besoin d'agent spécialisé\n\n"
-    "Réponds UNIQUEMENT par le JSON valide, sans texte autour."
+    "Réponds UNIQUEMENT par {\"target\": \"<id>\"} sans aucun autre champ ni texte."
 )
+
+SHORT_TARGET_ALIASES = {
+    "coder": "agent-coder",
+    "auditor": "agent-auditor",
+    "devops": "agent-devops",
+    "rag-support": "agent-rag-support",
+    "support": "agent-rag-support",
+    "rag": "agent-rag-support",
+    "verifier": "agent-verifier",
+    "sales": "agent-sales",
+    "finance": "agent-finance-json",
+    "finance-json": "agent-finance-json",
+    "legal": "agent-legal",
+    "erp": "agent-erp",
+    "analyst": "agent-analyst",
+}
 
 
 def get_tier_config(tier_id: str) -> Dict[str, Any]:
@@ -168,20 +185,27 @@ async def route_request_via_boss(
             raw_content = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "")
             parsed = _extract_first_json_object(raw_content)
             if not parsed:
-                return {
-                    "boss_model": boss_model,
-                    "target": "direct",
-                    "reason": f"JSON Boss invalide: {raw_content[:80]}",
-                    "routing_ms": routing_ms,
-                    "valid_json": False,
-                }
+                m_tgt = re.search(r'"target"\s*:\s*"([^"]+)"', raw_content)
+                if m_tgt:
+                    parsed = {"target": m_tgt.group(1), "reason": ""}
+                else:
+                    return {
+                        "boss_model": boss_model,
+                        "target": "direct",
+                        "reason": f"JSON Boss invalide: {raw_content[:80]}",
+                        "routing_ms": routing_ms,
+                        "valid_json": False,
+                    }
             target = str(parsed.get("target") or "").strip().lower()
             reason = str(parsed.get("reason") or "").strip()[:140]
+            if target in SHORT_TARGET_ALIASES:
+                target = SHORT_TARGET_ALIASES[target]
             if target not in VALID_TARGETS:
-                # Tolère une correspondance souple sur un préfixe exact d'agent
                 matched = next((k for k in VALID_AGENT_KEYS if k in target), None)
                 if matched:
                     target = matched
+                elif any(alias in target for alias in SHORT_TARGET_ALIASES):
+                    target = next(v for a, v in SHORT_TARGET_ALIASES.items() if a in target)
                 elif "chain" in target or "multi" in target:
                     target = "chain"
                 else:
