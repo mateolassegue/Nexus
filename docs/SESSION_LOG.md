@@ -10,7 +10,7 @@ Ce fichier sert de **mémoire persistante versionnée sur GitHub** afin qu’`ag
 
 | Palier | Classe matérielle | Mode | Statut | Score | Tests | Durée |
 | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
-| **T10** | Station IA Pro (~10 000 €) | Direct (à re-valider via Boss) | 🔄 Direct 100% | 100.0 / 100 | 12 / 12 | 1862 s |
+| **T10** | Station IA Pro (~10 000 €) | Boss `qwen3:30b-a3b` | ✅ Validé | 100.0 / 100 | 12 / 12 | 1945 s |
 | **T9** | Serveur IA 96 – 128 Go | Boss `mistral-small:24b` | ✅ Validé | 100.0 / 100 | 12 / 12 | 1578 s |
 | **T8** | Station Bi-GPU / 48 – 64 Go | Boss `qwen3.5:9b-q4_K_M` | ✅ Validé | 100.0 / 100 | 12 / 12 | 776 s |
 | **T7** | Apple Silicon 32 – 36 Go unifiés | Boss `qwen3.5:9b-q4_K_M` | ✅ Validé | 100.0 / 100 | 12 / 12 | 567 s |
@@ -63,3 +63,4 @@ Toutes les requêtes passent par le **Boss/Orchestrateur** du palier (`backend/a
 - **2026-12-23 08:05 UTC** — Endurance 100 prompts (`T6`, `P100-FINAL`) : **88/100 (88.0 %)**, routage Boss **94.0 %**, P50=18.0s
 - **2026-12-23 08:08 UTC** — Correctifs post-endurance appliqués & vérifiés **6/6 (100 %)** + 14/14 pytest : recherche RAG hybride cosinus+mots-clés (`local_rag.py`), schémas JSON canoniques pour `agent-erp` / `agent-finance-json`, `use_rag=True` pour `agent-auditor`, priorité docs internes dans `boss_router.py`.
 - **2026-12-23 08:59 UTC** — Palier **T9** (Serveur IA 96 – 128 Go, Boss `mistral-small:24b`) : **100.0/100 (12/12) via Orchestrateur**
+- **2026-12-23 09:32 UTC** — Palier **T10** (Station IA Pro (~10 000 €), Boss `qwen3:30b-a3b`) : **100.0/100 (12/12) via Orchestrateur**
