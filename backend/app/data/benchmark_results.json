@@ -316,6 +316,137 @@
           "notes": []
         }
       ]
+    },
+    "T7": {
+      "tier": "T7",
+      "tier_name": "Apple Silicon 32 – 36 Go unifiés",
+      "boss_model": "qwen3.5:9b-q4_K_M",
+      "orchestrated_via_boss": true,
+      "avg": 100.0,
+      "perfect": 12,
+      "total": 12,
+      "results": [
+        {
+          "test": "agent-coder",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-coder@qwen2.5-coder:32b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-coder",
+          "routing_ms": 9786,
+          "score": 100.0,
+          "ms": 32323,
+          "notes": []
+        },
+        {
+          "test": "agent-auditor",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-auditor@deepseek-r1:32b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-auditor",
+          "routing_ms": 6033,
+          "score": 100.0,
+          "ms": 60948,
+          "notes": []
+        },
+        {
+          "test": "agent-devops",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-devops@qwen2.5-coder:32b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-devops",
+          "routing_ms": 5943,
+          "score": 100.0,
+          "ms": 15905,
+          "notes": []
+        },
+        {
+          "test": "agent-rag-support",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-rag-support@mistral-small:24b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-rag-support",
+          "routing_ms": 6001,
+          "score": 100.0,
+          "ms": 61269,
+          "notes": []
+        },
+        {
+          "test": "agent-verifier",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-verifier@mistral-small:24b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-verifier",
+          "routing_ms": 18954,
+          "score": 100.0,
+          "ms": 28724,
+          "notes": []
+        },
+        {
+          "test": "agent-sales",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-sales@mistral-small:24b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-sales",
+          "routing_ms": 5717,
+          "score": 100.0,
+          "ms": 19504,
+          "notes": []
+        },
+        {
+          "test": "agent-finance-json",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-finance-json@qwen3.5:9b-q4_K_M",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-finance-json",
+          "routing_ms": 6283,
+          "score": 100.0,
+          "ms": 8014,
+          "notes": []
+        },
+        {
+          "test": "agent-legal",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-legal@mistral-small:24b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-legal",
+          "routing_ms": 1250,
+          "score": 100.0,
+          "ms": 28536,
+          "notes": []
+        },
+        {
+          "test": "agent-erp",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-erp@qwen3:30b-a3b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-erp",
+          "routing_ms": 5849,
+          "score": 100.0,
+          "ms": 68138,
+          "notes": []
+        },
+        {
+          "test": "agent-analyst",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-analyst@qwen3:30b-a3b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-analyst",
+          "routing_ms": 12323,
+          "score": 100.0,
+          "ms": 29158,
+          "notes": []
+        },
+        {
+          "test": "vscode-tool-calling",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-coder@qwen2.5-coder:32b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-coder",
+          "routing_ms": 6278,
+          "score": 100.0,
+          "ms": 84868,
+          "notes": []
+        },
+        {
+          "test": "multi-agent-chain",
+          "model": "boss:qwen3.5:9b-q4_K_M->chain-47bf1843",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "chain",
+          "routing_ms": 12266,
+          "score": 100.0,
+          "ms": 129804,
+          "notes": []
+        }
+      ]
     }
   }
 }
