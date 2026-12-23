@@ -65,3 +65,4 @@ Toutes les requêtes passent par le **Boss/Orchestrateur** du palier (`backend/a
 - **2026-12-23 08:59 UTC** — Palier **T9** (Serveur IA 96 – 128 Go, Boss `mistral-small:24b`) : **100.0/100 (12/12) via Orchestrateur**
 - **2026-12-23 09:32 UTC** — Palier **T10** (Station IA Pro (~10 000 €), Boss `qwen3:30b-a3b`) : **100.0/100 (12/12) via Orchestrateur**
 - **2026-12-23 09:39 UTC** — Endurance 100 prompts (`T6`, `P025`) : **25/25 (100.0 %)**, routage Boss **96.0 %**, P50=2.8s
+- **2026-12-23 09:46 UTC** — Endurance 100 prompts (`T6`, `P050`) : **50/50 (100.0 %)**, routage Boss **98.0 %**, P50=3.2s
