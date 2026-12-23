@@ -727,6 +727,14 @@ async def openai_chat_completions(
         sys_p = resolved_ag["system_prompt"]
         if rag_ctx:
             sys_p += f"\n\nExtraits sources internes :\n{rag_ctx}"
+        elif eco_agent_direct["key"] == "agent-rag-support" and "source" not in prompt.lower() and "extrait" not in prompt.lower():
+            sys_p = (
+                "Tu es un conseiller support client rigoureux et professionnel. "
+                "Aucun document interne spécifique n'est joint à ce ticket : "
+                "rédige une réponse support claire, polie et concise qui reprend explicitement le sujet du client "
+                "(ex. diagnostic matériel/logiciel, vérifications alimentation/connexions/logs) "
+                "sans jamais inventer de référence de manuel, d'IP, de prix ou de délai."
+            )
 
         ollama_msgs = [{"role": "system", "content": sys_p}] + [
             {"role": m["role"], "content": m["content"]}
