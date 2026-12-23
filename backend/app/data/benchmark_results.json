@@ -447,6 +447,137 @@
           "notes": []
         }
       ]
+    },
+    "T6": {
+      "tier": "T6",
+      "tier_name": "Station GPU 24 Go (L4 / RTX 4090)",
+      "boss_model": "qwen3.5:9b-q4_K_M",
+      "orchestrated_via_boss": true,
+      "avg": 100.0,
+      "perfect": 12,
+      "total": 12,
+      "results": [
+        {
+          "test": "agent-coder",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-coder@qwen2.5-coder:14b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-coder",
+          "routing_ms": 5739,
+          "score": 100.0,
+          "ms": 24452,
+          "notes": []
+        },
+        {
+          "test": "agent-auditor",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-auditor@deepseek-r1:14b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-auditor",
+          "routing_ms": 1324,
+          "score": 100.0,
+          "ms": 21545,
+          "notes": []
+        },
+        {
+          "test": "agent-devops",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-devops@qwen2.5-coder:14b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-devops",
+          "routing_ms": 1220,
+          "score": 100.0,
+          "ms": 5101,
+          "notes": []
+        },
+        {
+          "test": "agent-rag-support",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-rag-support@qwen3.5:9b-q4_K_M",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-rag-support",
+          "routing_ms": 1317,
+          "score": 100.0,
+          "ms": 4399,
+          "notes": []
+        },
+        {
+          "test": "agent-verifier",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-verifier@deepseek-r1:14b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-verifier",
+          "routing_ms": 1284,
+          "score": 100.0,
+          "ms": 13382,
+          "notes": []
+        },
+        {
+          "test": "agent-sales",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-sales@mistral-small:24b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-sales",
+          "routing_ms": 1037,
+          "score": 100.0,
+          "ms": 54575,
+          "notes": []
+        },
+        {
+          "test": "agent-finance-json",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-finance-json@qwen3.5:9b-q4_K_M",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-finance-json",
+          "routing_ms": 22259,
+          "score": 100.0,
+          "ms": 24002,
+          "notes": []
+        },
+        {
+          "test": "agent-legal",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-legal@mistral-small:24b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-legal",
+          "routing_ms": 1258,
+          "score": 100.0,
+          "ms": 30449,
+          "notes": []
+        },
+        {
+          "test": "agent-erp",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-erp@qwen3.5:9b-q4_K_M",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-erp",
+          "routing_ms": 5853,
+          "score": 100.0,
+          "ms": 8386,
+          "notes": []
+        },
+        {
+          "test": "agent-analyst",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-analyst@qwen3.5:9b-q4_K_M",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-analyst",
+          "routing_ms": 1436,
+          "score": 100.0,
+          "ms": 6442,
+          "notes": []
+        },
+        {
+          "test": "vscode-tool-calling",
+          "model": "boss:qwen3.5:9b-q4_K_M->agent-coder@qwen2.5-coder:14b",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "agent-coder",
+          "routing_ms": 1572,
+          "score": 100.0,
+          "ms": 32957,
+          "notes": []
+        },
+        {
+          "test": "multi-agent-chain",
+          "model": "boss:qwen3.5:9b-q4_K_M->chain-9983f4e8",
+          "boss_model": "qwen3.5:9b-q4_K_M",
+          "routed_to": "chain",
+          "routing_ms": 1205,
+          "score": 100.0,
+          "ms": 58584,
+          "notes": []
+        }
+      ]
     }
   }
 }
