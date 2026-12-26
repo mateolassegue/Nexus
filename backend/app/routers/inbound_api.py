@@ -499,6 +499,50 @@ def _is_webui_meta_task(text: str) -> bool:
     )
 
 
+_WEBUI_BUILTIN_TOOL_NAMES = {
+    "search_notes",
+    "manage_note",
+    "search_canvases",
+    "manage_canvas",
+    "search_artifacts",
+    "manage_artifact",
+    "search_memories",
+    "list_memories",
+    "list_memory_paths",
+    "read_memory_path",
+    "update_memory",
+    "search_chats",
+    "view_chat",
+    "search_channels",
+    "search_channel_messages",
+    "search_knowledge_bases",
+    "search_knowledge_files",
+    "delegate_task",
+    "get_current_timestamp",
+    "list_chat_files",
+    "grep_chat_files",
+    "query_chat_files",
+    "display_file",
+}
+
+
+def _is_webui_builtin_tools(tools: Optional[List[Dict[str, Any]]]) -> bool:
+    """Détecte le pack d'outils natifs injecté automatiquement par Open WebUI v0.14+ sur chaque message.
+
+    Ce pack (~30 outils / ~9 500 tokens) sature le contexte des modèles locaux et empêche le routage
+    Boss sur les messages normaux (« salut », code, RAG, finance). Les vrais outils IDE/MCP
+    (VS Code, Cline, Continue, n8n) restent 100 % routés en MODE 1.
+    """
+    if not tools or len(tools) < 4:
+        return False
+    names = {
+        str((t.get("function") or {}).get("name") or "").strip()
+        for t in tools
+        if isinstance(t, dict)
+    }
+    return len(names & _WEBUI_BUILTIN_TOOL_NAMES) >= 3
+
+
 def _is_small_talk(text: str) -> bool:
     clean = text.strip()
     return len(clean) <= 40 and bool(_SMALL_TALK_RE.match(clean))
@@ -600,8 +644,16 @@ async def openai_chat_completions(
         raise HTTPException(status_code=400, detail="Aucun message utilisateur fourni.")
 
     eff_max_tokens = payload.max_completion_tokens or payload.max_tokens or 1024
-    has_tools = bool(payload.tools)
     has_tool_results = any(m.get("role") == "tool" for m in raw_messages)
+    raw_has_tools = bool(payload.tools)
+    # Ignore le pack d'outils natifs passifs injecté par Open WebUI v0.14+ (et le small-talk)
+    # pour laisser l'Orchestrateur Boss répondre immédiatement sans saturer le contexte GPU.
+    if raw_has_tools and not has_tool_results and (
+        _is_webui_builtin_tools(payload.tools) or _is_small_talk(prompt)
+    ):
+        has_tools = False
+    else:
+        has_tools = raw_has_tools
 
     # --- ROUTAGE RÉEL PAR L'ORCHESTRATEUR (BOSS) QUAND `model` EST "nexus" / "auto" / "boss" / VIDE ---
     req_model_raw = (payload.model or "").strip()
@@ -688,10 +740,10 @@ async def openai_chat_completions(
                 boss = get_configured_orchestrator()
                 used_model = boss if (boss and boss in avail) else avail[0]
 
+            tool_turns = sum(1 for m in raw_messages if m.get("role") == "tool")
             ollama_req: Dict[str, Any] = {
                 "model": used_model,
                 "messages": ollama_msgs,
-                "tools": payload.tools,
                 "stream": False,
                 "think": False,
                 "options": {
@@ -699,6 +751,9 @@ async def openai_chat_completions(
                     "num_predict": eff_max_tokens,
                 },
             }
+            # Garde-fou anti-boucle infinie d'appels d'outils (au bout de 4 tours `role: tool`, force une réponse texte)
+            if tool_turns < 4:
+                ollama_req["tools"] = payload.tools
 
             async with vram_coordinator.acquire(used_model, boss_ref_m1):
                 r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
