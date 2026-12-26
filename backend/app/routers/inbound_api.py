@@ -28,9 +28,11 @@ from app.security import (
     resolve_effective_tenant_id,
 )
 from app.services.boss_router import (
+    get_installed_models_cached,
     maybe_unload_boss_for_specialist,
     route_request_via_boss,
     unload_ollama_model_quiet,
+    vram_coordinator,
 )
 from app.services.chain_runner import execute_chain_real
 from app.services.local_rag import search_tenant_documents
@@ -502,6 +504,48 @@ def _is_small_talk(text: str) -> bool:
     return len(clean) <= 40 and bool(_SMALL_TALK_RE.match(clean))
 
 
+def _record_inbound_telemetry(
+    db: Session,
+    tenant_id: str,
+    node_id: str,
+    event_type: str,
+    latency_ms: int,
+    tokens_in: int,
+    tokens_out: int,
+    tokens_per_sec: float,
+    chain_id: Optional[str] = None,
+    status_code: int = 200,
+) -> None:
+    """Enregistre un événement de télémétrie /v1 sans jamais pouvoir faire échouer la requête."""
+    try:
+        cid = chain_id
+        if not cid:
+            row = db.query(AgentChain.id).filter(AgentChain.tenant_id == tenant_id).first()
+            cid = row[0] if row else None
+        if not cid:
+            return
+        db.add(
+            TelemetryEvent(
+                tenant_id=tenant_id,
+                chain_id=cid,
+                node_id=node_id,
+                event_type=event_type,
+                latency_ms=max(0, int(latency_ms)),
+                ttft_ms=max(0, int(latency_ms)),
+                tokens_in=max(0, int(tokens_in)),
+                tokens_out=max(0, int(tokens_out)),
+                tokens_per_sec=round(max(0.0, float(tokens_per_sec)), 1),
+                status_code=status_code,
+            )
+        )
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
 async def _fast_chat_reply(prompt: str) -> tuple[str, str, int]:
     """Fast-Path conversationnel (< 2 s) sur l'Orchestrateur (Boss) déjà chaud en VRAM."""
     model = get_configured_orchestrator() or "lfm3:1.7b"
@@ -569,11 +613,13 @@ async def openai_chat_completions(
 
     boss_decision: Optional[Dict[str, Any]] = None
     is_meta_task = _is_webui_meta_task(prompt)
+    if is_meta_task:
+        eff_max_tokens = min(eff_max_tokens, 160)
     if req_model_low in ("", "nexus", "nexus-auto", "auto", "boss") and not has_tool_results:
         if is_meta_task:
             boss_decision = None  # Réponse rapide directe sur le Boss chaud (titre/tags Open WebUI)
-        elif _is_small_talk(prompt) and not payload.stream and not has_tools:
-            boss_decision = None  # Géré par Fast-Path Boss plus bas
+        elif _is_small_talk(prompt) and not has_tools:
+            boss_decision = None  # Réponse directe rapide sur le Boss (streaming ou Fast-Path)
         else:
             t_names_for_boss = [
                 str((t.get("function") or {}).get("name") or "").strip()
@@ -634,24 +680,13 @@ async def openai_chat_completions(
             )
             ollama_msgs = [{"role": "system", "content": tool_sys}] + ollama_msgs
 
-        # Fallback automatique si le modèle demandé n'est pas installé dans Ollama
+        # Fallback automatique si le modèle demandé n'est pas installé dans Ollama (cache 15 s)
+        boss_ref_m1 = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
         async with httpx.AsyncClient(timeout=180.0, verify=False, trust_env=False) as client:
-            try:
-                r_tags = await client.get("http://127.0.0.1:11434/api/tags", timeout=3.0)
-                if r_tags.status_code == 200:
-                    avail = [
-                        m.get("name", "")
-                        for m in r_tags.json().get("models", [])
-                        if m.get("name") and "embed" not in m.get("name", "").lower()
-                    ]
-                    if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
-                        boss = get_configured_orchestrator()
-                        used_model = boss if (boss and boss in avail) else avail[0]
-            except Exception:
-                pass
-
-            if boss_decision and boss_decision.get("boss_model"):
-                await maybe_unload_boss_for_specialist(client, boss_decision["boss_model"], used_model)
+            avail = await get_installed_models_cached(client)
+            if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
+                boss = get_configured_orchestrator()
+                used_model = boss if (boss and boss in avail) else avail[0]
 
             ollama_req: Dict[str, Any] = {
                 "model": used_model,
@@ -665,12 +700,14 @@ async def openai_chat_completions(
                 },
             }
 
+            async with vram_coordinator.acquire(used_model, boss_ref_m1):
+                r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+            if r.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"Ollama tool-call HTTP {r.status_code}: {r.text[:160]}")
+            data = r.json()
+
             if payload.stream:
                 # Streaming SSE OpenAI-compatible (émet content ou tool_calls deltas puis [DONE])
-                r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
-                if r.status_code != 200:
-                    raise HTTPException(status_code=502, detail=f"Ollama tool-call HTTP {r.status_code}: {r.text[:160]}")
-                data = r.json()
                 msg_obj = data.get("message") or {}
                 tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
                 reply_txt = (msg_obj.get("content") or "").strip()
@@ -724,11 +761,6 @@ async def openai_chat_completions(
                     yield "data: [DONE]\n\n"
 
                 return StreamingResponse(_tool_sse(), media_type="text/event-stream")
-
-            r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
-            if r.status_code != 200:
-                raise HTTPException(status_code=502, detail=f"Ollama tool-call HTTP {r.status_code}: {r.text[:160]}")
-            data = r.json()
 
         msg_obj = data.get("message") or {}
         tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
@@ -828,20 +860,13 @@ async def openai_chat_completions(
             if m["role"] in ("user", "assistant") and m["content"]
         ]
 
+        boss_now = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
         try:
             async with httpx.AsyncClient(timeout=420.0, verify=False, trust_env=False) as client:
-                r_tags = await client.get("http://127.0.0.1:11434/api/tags", timeout=3.0)
-                avail = [
-                    m.get("name", "")
-                    for m in (r_tags.json().get("models", []) if r_tags.status_code == 200 else [])
-                    if m.get("name") and "embed" not in m.get("name", "").lower()
-                ]
+                avail = await get_installed_models_cached(client)
                 if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
                     boss = get_configured_orchestrator()
                     used_model = boss if (boss and boss in avail) else avail[0]
-
-                if boss_decision and boss_decision.get("boss_model"):
-                    await maybe_unload_boss_for_specialist(client, boss_decision["boss_model"], used_model)
 
                 chat_req: Dict[str, Any] = {
                     "model": used_model,
@@ -856,39 +881,37 @@ async def openai_chat_completions(
                 if resolved_ag["expect_json"] or (payload.response_format and payload.response_format.get("type") == "json_object"):
                     chat_req["format"] = "json"
 
-                r = await client.post("http://127.0.0.1:11434/api/chat", json=chat_req)
-                if r.status_code != 200:
-                    raise HTTPException(status_code=502, detail=f"Ollama HTTP {r.status_code}")
-                data = r.json()
-                msg_obj = data.get("message") or {}
-                content = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "")
+                # Concurrence adaptée au matériel : partagée si Boss + spécialiste tiennent en VRAM,
+                # relais exclusif propre uniquement si la VRAM GPU l'impose (ex. 32B sur 24 Go).
+                async with vram_coordinator.acquire(used_model, boss_now):
+                    r = await client.post("http://127.0.0.1:11434/api/chat", json=chat_req)
+                    if r.status_code != 200:
+                        raise HTTPException(status_code=502, detail=f"Ollama HTTP {r.status_code}")
+                    data = r.json()
+                    msg_obj = data.get("message") or {}
+                    content = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "")
 
-                # Auto-réparation AST Python 1-coup pour agent code
-                if "code_gen" in resolved_ag["skills"] and "agent-coder" == eco_agent_direct["key"]:
-                    ast_ok, ast_err = check_python_syntax(content)
-                    if not ast_ok and ast_err:
-                        rep = await client.post(
-                            "http://127.0.0.1:11434/api/chat",
-                            json={
-                                "model": used_model,
-                                "stream": False,
-                                "think": False,
-                                "messages": ollama_msgs + [
-                                    {"role": "assistant", "content": content},
-                                    {"role": "user", "content": f"Erreur de syntaxe ({ast_err}). Corrige et renvoie UNIQUEMENT un bloc ```python``` complet et valide."},
-                                ],
-                                "options": {"temperature": 0.0, "num_predict": eff_max_tokens},
-                            },
-                        )
-                        if rep.status_code == 200:
-                            fixed = strip_think_tags((rep.json().get("message") or {}).get("content") or "")
-                            if fixed and check_python_syntax(fixed)[0]:
-                                content = fixed
-
-                # Relais VRAM : décharge les modèles spécialistes hors Boss après appel direct pour libérer la VRAM/RAM
-                boss_now = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
-                if used_model != boss_now:
-                    await unload_ollama_model_quiet(client, used_model)
+                    # Auto-réparation AST Python 1-coup pour agent code (dans le même bail VRAM = zéro reload)
+                    if "code_gen" in resolved_ag["skills"] and "agent-coder" == eco_agent_direct["key"]:
+                        ast_ok, ast_err = check_python_syntax(content)
+                        if not ast_ok and ast_err:
+                            rep = await client.post(
+                                "http://127.0.0.1:11434/api/chat",
+                                json={
+                                    "model": used_model,
+                                    "stream": False,
+                                    "think": False,
+                                    "messages": ollama_msgs + [
+                                        {"role": "assistant", "content": content},
+                                        {"role": "user", "content": f"Erreur de syntaxe ({ast_err}). Corrige et renvoie UNIQUEMENT un bloc ```python``` complet et valide."},
+                                    ],
+                                    "options": {"temperature": 0.0, "num_predict": eff_max_tokens},
+                                },
+                            )
+                            if rep.status_code == 200:
+                                fixed = strip_think_tags((rep.json().get("message") or {}).get("content") or "")
+                                if fixed and check_python_syntax(fixed)[0]:
+                                    content = fixed
         except HTTPException:
             raise
         except httpx.TimeoutException:
@@ -904,21 +927,16 @@ async def openai_chat_completions(
         latency_ms = int((time.perf_counter() - t0) * 1000)
         tps = round(tok_out / (eval_ns / 1e9), 1) if eval_ns > 0 else round(tok_out / max(0.05, latency_ms / 1000.0), 1)
 
-        db.add(
-            TelemetryEvent(
-                tenant_id=key_obj.tenant_id,
-                chain_id=None,
-                node_id=eco_agent_direct["key"],
-                event_type="inbound_agent",
-                latency_ms=latency_ms,
-                ttft_ms=latency_ms,
-                tokens_in=tok_in,
-                tokens_out=tok_out,
-                tokens_per_sec=tps,
-                status_code=200,
-            )
+        _record_inbound_telemetry(
+            db=db,
+            tenant_id=key_obj.tenant_id,
+            node_id=eco_agent_direct["key"],
+            event_type="inbound_agent",
+            latency_ms=latency_ms,
+            tokens_in=tok_in,
+            tokens_out=tok_out,
+            tokens_per_sec=tps,
         )
-        db.commit()
 
         log_audit(
             db,
@@ -1139,18 +1157,17 @@ async def openai_chat_completions(
         matched_chain = target_chain
 
     if matched_chain is not None:
-        if boss_decision and boss_decision.get("boss_model"):
-            async with httpx.AsyncClient(timeout=15.0, verify=False, trust_env=False) as _cl:
-                await unload_ollama_model_quiet(_cl, boss_decision["boss_model"])
+        boss_ref_ch = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
         enriched_prompt = (
             f"{prompt}\n\nContexte Salle d'archives :\n{rag_ctx}" if rag_ctx else prompt
         )
-        result = await execute_chain_real(
-            db=db,
-            chain=matched_chain,
-            user_input=enriched_prompt,
-            max_tokens=eff_max_tokens,
-        )
+        async with vram_coordinator.acquire(matched_chain.id, boss_ref_ch, force_exclusive=True):
+            result = await execute_chain_real(
+                db=db,
+                chain=matched_chain,
+                user_input=enriched_prompt,
+                max_tokens=eff_max_tokens,
+            )
         content = result.get("final_output") or ""
         total_tokens = int(result.get("total_tokens") or 0)
         used_model = (
@@ -1195,82 +1212,86 @@ async def openai_chat_completions(
             if m["role"] in ("user", "assistant") and m["content"]
         ]
 
-        # Streaming SSE réel compatible OpenAI (requis par VS Code / Continue / Cline / Cursor)
+        boss_ref_m3 = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
+
+        # Streaming SSE réel compatible OpenAI (requis par Open WebUI / VS Code / Continue / Cline / Cursor)
         if payload.stream:
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
 
             async def _stream_sse():
-                async with httpx.AsyncClient(timeout=120.0, verify=False, trust_env=False) as client:
-                    async with client.stream(
-                        "POST",
-                        "http://127.0.0.1:11434/api/chat",
-                        json={
-                            "model": used_model,
-                            "messages": ollama_messages,
-                            "stream": True,
-                            "think": False,
-                            "options": {
-                                "temperature": payload.temperature if payload.temperature is not None else 0.2,
-                                "num_predict": eff_max_tokens,
+                async with vram_coordinator.acquire(used_model, boss_ref_m3):
+                    async with httpx.AsyncClient(timeout=120.0, verify=False, trust_env=False) as client:
+                        async with client.stream(
+                            "POST",
+                            "http://127.0.0.1:11434/api/chat",
+                            json={
+                                "model": used_model,
+                                "messages": ollama_messages,
+                                "stream": True,
+                                "think": False,
+                                "options": {
+                                    "temperature": payload.temperature if payload.temperature is not None else 0.2,
+                                    "num_predict": eff_max_tokens,
+                                },
                             },
-                        },
-                    ) as resp:
-                        async for line in resp.aiter_lines():
-                            if not line:
-                                continue
-                            try:
-                                ev = json.loads(line)
-                            except Exception:
-                                continue
-                            tok_txt = (ev.get("message") or {}).get("content") or ""
-                            done = bool(ev.get("done"))
-                            if tok_txt:
-                                chunk = {
-                                    "id": cid,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": used_model,
-                                    "choices": [{"index": 0, "delta": {"content": tok_txt}, "finish_reason": None}],
-                                }
-                                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-                            if done:
-                                fin = {
-                                    "id": cid,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": used_model,
-                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                                }
-                                yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
-                                yield "data: [DONE]\n\n"
+                        ) as resp:
+                            async for line in resp.aiter_lines():
+                                if not line:
+                                    continue
+                                try:
+                                    ev = json.loads(line)
+                                except Exception:
+                                    continue
+                                tok_txt = (ev.get("message") or {}).get("content") or ""
+                                done = bool(ev.get("done"))
+                                if tok_txt:
+                                    chunk = {
+                                        "id": cid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": used_model,
+                                        "choices": [{"index": 0, "delta": {"content": tok_txt}, "finish_reason": None}],
+                                    }
+                                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                                if done:
+                                    fin = {
+                                        "id": cid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": used_model,
+                                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                    }
+                                    yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
+                                    yield "data: [DONE]\n\n"
             return StreamingResponse(_stream_sse(), media_type="text/event-stream")
 
         content = ""
         total_tokens = 0
         ok_status = True
-        async with httpx.AsyncClient(timeout=90.0, verify=False, trust_env=False) as client:
-            r = await client.post(
-                "http://127.0.0.1:11434/api/chat",
-                json={
-                    "model": used_model,
-                    "messages": ollama_messages,
-                    "stream": False,
-                    "think": False,
-                    "options": {
-                        "temperature": payload.temperature if payload.temperature is not None else 0.2,
-                        "num_predict": eff_max_tokens,
+        async with vram_coordinator.acquire(used_model, boss_ref_m3):
+            async with httpx.AsyncClient(timeout=90.0, verify=False, trust_env=False) as client:
+                r = await client.post(
+                    "http://127.0.0.1:11434/api/chat",
+                    json={
+                        "model": used_model,
+                        "messages": ollama_messages,
+                        "stream": False,
+                        "think": False,
+                        "options": {
+                            "temperature": payload.temperature if payload.temperature is not None else 0.2,
+                            "num_predict": eff_max_tokens,
+                        },
                     },
-                },
-            )
-            if r.status_code == 200:
-                data = r.json()
-                msg_obj = data.get("message") or {}
-                content = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
-                total_tokens = int(data.get("prompt_eval_count") or 0) + int(data.get("eval_count") or 0)
-            else:
-                ok_status = False
-                content = f"Erreur modèle local (HTTP {r.status_code})."
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    msg_obj = data.get("message") or {}
+                    content = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+                    total_tokens = int(data.get("prompt_eval_count") or 0) + int(data.get("eval_count") or 0)
+                else:
+                    ok_status = False
+                    content = f"Erreur modèle local (HTTP {r.status_code})."
 
     latency_ms = int((time.perf_counter() - t0) * 1000)
 

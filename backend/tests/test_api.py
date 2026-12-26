@@ -757,3 +757,93 @@ def test_tier_adapted_templates_disk_quota_and_launcher_vram(client):
         os.unlink(_tmp_policy.name)
     except OSError:
         pass
+
+
+def test_concurrent_vram_coordinator_and_fast_boss_routing():
+    import asyncio
+    from app.services.boss_router import (
+        VramConcurrencyCoordinator,
+        fast_pre_route,
+        get_parallel_capacity_for_tier,
+        needs_exclusive_vram_relay,
+    )
+
+    # 1. Pré-routage déterministe 0 ms (libère instantanément le Boss)
+    assert fast_pre_route("Lis le fichier main.py", has_tools=True, has_chains=True) == (
+        "agent-coder",
+        "fast-path:ide-tools",
+    )
+    assert fast_pre_route("Lance une chaîne multi-agents code puis audit", has_tools=False, has_chains=True) == (
+        "chain",
+        "fast-path:explicit-chain",
+    )
+    assert fast_pre_route("Écris une fonction Python", has_tools=False, has_chains=True) is None
+
+    # 2. Capacité de parallélisme adaptée au matériel (T1..T10)
+    assert get_parallel_capacity_for_tier("T1")["num_parallel"] == 1
+    assert get_parallel_capacity_for_tier("T6")["num_parallel"] == 4
+    assert get_parallel_capacity_for_tier("T10")["num_parallel"] == 8
+
+    # 3. Cohabitation VRAM vs Relais exclusif selon la capacité GPU réelle
+    # Sur L4 (22.5 Go) : Boss 9B (~6.6 Go) + 14B (~9.0 Go) = 15.6 Go <= 85 % -> COHABITATION (parallèle !)
+    assert needs_exclusive_vram_relay("qwen3.5:9b-q4_K_M", "qwen3.5:9b-q4_K_M", vram_total_gb=22.5) is False
+    assert needs_exclusive_vram_relay("qwen3.5:9b-q4_K_M", "deepseek-r1:14b", vram_total_gb=22.5) is False
+    # Sur L4 (22.5 Go) : Boss 9B + 32B (~19.5 Go) -> RELAIS EXCLUSIF (capacité matériel oblige)
+    assert needs_exclusive_vram_relay("qwen3.5:9b-q4_K_M", "qwen2.5-coder:32b", vram_total_gb=22.5) is True
+    # Sur Station Bi-GPU 48 Go (T8) : Boss 9B + 32B -> COHABITATION (parallèle !)
+    assert needs_exclusive_vram_relay("qwen3.5:9b-q4_K_M", "qwen2.5-coder:32b", vram_total_gb=48.0) is False
+
+    # 4. Vérifie la concurrence réelle (shared overlap + exclusive wait/coalesce sans deadlock)
+    async def _run_sim():
+        coord = VramConcurrencyCoordinator(max_heavy_parallel=2)
+        max_shared_overlap = 0
+        cur_shared = 0
+        max_heavy_overlap = 0
+        cur_heavy = 0
+        heavy_ran_while_shared = False
+
+        async def shared_job():
+            nonlocal cur_shared, max_shared_overlap
+            async with coord.acquire(
+                "deepseek-r1:14b",
+                "qwen3.5:9b-q4_K_M",
+                ollama_root="http://127.0.0.1:9",
+                vram_total_gb=22.5,
+            ) as is_excl:
+                assert is_excl is False
+                cur_shared += 1
+                max_shared_overlap = max(max_shared_overlap, cur_shared)
+                await asyncio.sleep(0.05)
+                cur_shared -= 1
+
+        async def heavy_job():
+            nonlocal cur_heavy, max_heavy_overlap, heavy_ran_while_shared
+            async with coord.acquire(
+                "qwen2.5-coder:32b",
+                "qwen3.5:9b-q4_K_M",
+                ollama_root="http://127.0.0.1:9",
+                vram_total_gb=22.5,
+            ) as is_excl:
+                assert is_excl is True
+                if cur_shared > 0:
+                    heavy_ran_while_shared = True
+                cur_heavy += 1
+                max_heavy_overlap = max(max_heavy_overlap, cur_heavy)
+                await asyncio.sleep(0.05)
+                cur_heavy -= 1
+
+        # Lance 3 requêtes partagées + 2 requêtes lourdes (même modèle 32B) EN SIMULTANÉ
+        await asyncio.gather(
+            shared_job(),
+            shared_job(),
+            shared_job(),
+            heavy_job(),
+            heavy_job(),
+        )
+        assert max_shared_overlap == 3, f"Attendu 3 partagées en parallèle, obtenu {max_shared_overlap}"
+        assert max_heavy_overlap == 2, f"Attendu 2 lourdes (même modèle) coalescées, obtenu {max_heavy_overlap}"
+        assert heavy_ran_while_shared is False, "Le modèle lourd ne doit jamais interrompre une requête partagée"
+        snap = coord.snapshot()
+        assert snap["active_shared"] == 0 and snap["active_exclusive"] == 0
+
+    asyncio.run(_run_sim())

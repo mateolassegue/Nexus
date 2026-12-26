@@ -389,7 +389,16 @@ def ensure_frontend_build(rebuild: bool = False, keep_node_modules: bool = False
             shutil.rmtree(node_modules_dir, ignore_errors=True)
 
 
-def ensure_ollama_running(max_models: int) -> bool:
+def _parallel_slots_for_tier(tier_id: str) -> int:
+    return {
+        "T1": 1, "T2": 1,
+        "T3": 2, "T4": 2,
+        "T5": 4, "T6": 4, "T7": 4,
+        "T8": 6, "T9": 8, "T10": 8,
+    }.get(tier_id, 2)
+
+
+def ensure_ollama_running(max_models: int, num_parallel: int = 2) -> bool:
     """Démarre Ollama en arrière-plan si installé et pas encore lancé."""
     if not shutil.which("ollama"):
         return False
@@ -405,7 +414,9 @@ def ensure_ollama_running(max_models: int) -> bool:
     env.setdefault("OLLAMA_KV_CACHE_TYPE", "q8_0")
     env.setdefault("OLLAMA_KEEP_ALIVE", "10m")
     env.setdefault("OLLAMA_MAX_LOADED_MODELS", str(max_models))
-    print(f"[Nexus] Démarrage d'Ollama local (OLLAMA_MAX_LOADED_MODELS={max_models}, KV=q8_0)...")
+    env.setdefault("OLLAMA_NUM_PARALLEL", str(max(1, int(num_parallel))))
+    env.setdefault("OLLAMA_MAX_QUEUE", "64")
+    print(f"[Nexus] Démarrage d'Ollama local (MAX_LOADED={max_models}, PARALLEL={num_parallel}, KV=q8_0)...")
     log_path = Path(os.environ.get("TEMP", "/tmp")) / "nexus-ollama.log"
     with open(log_path, "ab") as log_f:
         subprocess.Popen(
@@ -465,6 +476,7 @@ def main() -> int:
 
     tier = detect_tier_summary(ram_total, ram_avail, gpu_name, vram_total, vram_free)
     max_models = int(tier["max_models"])
+    num_parallel = _parallel_slots_for_tier(str(tier["id"]))
     ref_mem_gb = float(tier["ref_gb"])
     ref_mem_kind = str(tier["ref_kind"])
 
@@ -491,7 +503,7 @@ def main() -> int:
     print(f"  Palier détecté               : {tier['id']} · {tier['name']}")
     print(f"  Boss / Embeddings calibrés   : {tier['boss']} · {tier['embed']}")
     print(f"  Env 1 · Mémoire (Modèles IA) : RAM {ram_avail}/{ram_total} Go libre | GPU {gpu_name} ({vram_free}/{vram_total} Go VRAM libre)")
-    print(f"          Budget rapide ({ref_mem_kind}) : ~{ref_mem_gb} Go -> {max_models} modèle(s) chaud(s) max (zéro swap)")
+    print(f"          Budget rapide ({ref_mem_kind}) : ~{ref_mem_gb} Go -> {max_models} modèle(s) chaud(s) · {num_parallel} req. simultanées (zéro swap)")
     print(f"  Env 2 · Stockage (IA/Presets): {disk_free}/{disk_total} Go libres sur le disque")
     print(f"  Réseau · IP appareil         : {lan_ip} (port sélectionné : {active_port})")
     print(f"           Accès réseau (LAN)  : {access_url}")
@@ -508,7 +520,7 @@ def main() -> int:
     if not args.skip_build:
         ensure_frontend_build(rebuild=args.rebuild, keep_node_modules=args.keep_node_modules)
     if not args.no_ollama:
-        ollama_ok = ensure_ollama_running(max_models)
+        ollama_ok = ensure_ollama_running(max_models, num_parallel=num_parallel)
         print(f"[Nexus] Ollama local : {'en ligne (127.0.0.1:11434)' if ollama_ok else 'non détecté (installez Ollama : https://ollama.com)'}")
 
     # 4. Lancement du serveur web unifié (API + Frontend compilé)
