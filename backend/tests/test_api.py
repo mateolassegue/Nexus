@@ -746,12 +746,16 @@ def test_tier_adapted_templates_disk_quota_and_launcher_vram(client):
     assert l4_tier["embed"] == "bge-m3"
     assert l4_tier["max_models"] == 2
 
-    # 6. Vérifie les helpers SSE Open WebUI, meta-tasks & filtrage des outils natifs passifs Open WebUI v0.14+
-    from app.routers.inbound_api import _is_webui_builtin_tools, _is_webui_meta_task, _sse_single_response
+    # 6. Vérifie les helpers SSE Open WebUI, meta-tasks, streaming live reasoning_content & filtrage outils natifs
+    from app.routers.inbound_api import _is_webui_builtin_tools, _is_webui_meta_task, _sse_chunk, _sse_single_response
     assert _is_webui_meta_task("### Task:\nGenerate a concise, 3-5 word title") is True
     assert _is_webui_meta_task("Écris une fonction Python") is False
     sse_resp = _sse_single_response("Bonjour Nexus", "boss:qwen3.5:9b-q4_K_M->agent-coder@qwen2.5-coder:32b", 10, 5)
     assert sse_resp.media_type == "text/event-stream"
+    chunk_r = _sse_chunk("cid-1", 123, "nexus", reasoning="🧭 Analyse...", role="assistant")
+    assert '"reasoning_content": "🧭 Analyse..."' in chunk_r
+    chunk_c = _sse_chunk("cid-1", 123, "nexus", content="Bonjour")
+    assert '"content": "Bonjour"' in chunk_c
     owui_builtin_pack = [
         {"type": "function", "function": {"name": n}}
         for n in ("search_notes", "manage_note", "search_memories", "search_chats", "get_current_timestamp")

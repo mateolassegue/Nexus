@@ -1,5 +1,6 @@
 """API entrante Nexus — Clés clients (nx_live_...) & passerelle OpenAI-compatible (/v1/*)."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -17,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.data.ecosystem_presets import ECOSYSTEM_AGENTS, get_ecosystem_agent, resolve_agent_for_tier
 from app.data.enterprise_library import ENTERPRISE_CHAIN_TEMPLATES, match_enterprise_template
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models import AgentChain, Connector, InboundApiKey, TelemetryEvent, Tenant, User
 from app.routers.chef import _bg_activate_chain_models
 from app.security import (
@@ -30,6 +31,7 @@ from app.security import (
 from app.services.boss_router import (
     get_installed_models_cached,
     maybe_unload_boss_for_specialist,
+    needs_exclusive_vram_relay,
     route_request_via_boss,
     unload_ollama_model_quiet,
     vram_coordinator,
@@ -623,6 +625,559 @@ async def _fast_chat_reply(prompt: str) -> tuple[str, str, int]:
     return "Bonjour ! Comment puis-je vous aider aujourd'hui ?", model, 12
 
 
+def _sse_chunk(
+    cid: str,
+    created: int,
+    model_id: str,
+    *,
+    content: Optional[str] = None,
+    reasoning: Optional[str] = None,
+    role: Optional[str] = None,
+    finish_reason: Optional[str] = None,
+    usage: Optional[Dict[str, int]] = None,
+) -> str:
+    """Formate un événement SSE OpenAI compatible Open WebUI (`delta.reasoning_content` + `delta.content`)."""
+    delta: Dict[str, Any] = {}
+    if role:
+        delta["role"] = role
+    if reasoning:
+        delta["reasoning_content"] = reasoning
+    if content:
+        delta["content"] = content
+    obj: Dict[str, Any] = {
+        "id": cid,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_id,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+    if usage is not None:
+        obj["usage"] = usage
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+def _live_orchestrated_sse_response(
+    *,
+    tenant_id: str,
+    key_label: str,
+    prompt: str,
+    normalized_msgs: List[Dict[str, str]],
+    req_model_raw: str,
+    active_tier_id: str,
+    eff_max_tokens: int,
+    payload_temperature: Optional[float],
+    payload_model_override: Optional[str],
+    payload_chain_id: Optional[str],
+    payload_expect_json: bool,
+    t0: float,
+) -> StreamingResponse:
+    """Streaming SSE temps réel avec suivi live de l'Orchestrateur dans `delta.reasoning_content`.
+
+    Dès t = 0 ms, l'utilisateur dans Open WebUI voit en direct ce que fait Nexus :
+    analyse Boss, recherche RAG, mode parallèle vs relais VRAM, chargement GPU (heartbeat 3,5 s),
+    puis génération mot-à-mot en direct sans jamais bloquer sur un écran vide.
+    """
+    cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+    created = int(time.time())
+    req_model_low = req_model_raw.lower()
+
+    async def _gen():
+        cur_model = req_model_raw or "nexus"
+        first_role_sent = False
+
+        def emit_status(msg: str, model_label: Optional[str] = None) -> str:
+            nonlocal first_role_sent
+            r_val = "assistant" if not first_role_sent else None
+            first_role_sent = True
+            return _sse_chunk(cid, created, model_label or cur_model, reasoning=msg, role=r_val)
+
+        def emit_content(txt: str, model_label: Optional[str] = None) -> str:
+            nonlocal first_role_sent
+            r_val = "assistant" if not first_role_sent else None
+            first_role_sent = True
+            return _sse_chunk(cid, created, model_label or cur_model, content=txt, role=r_val)
+
+        try:
+            # 1. Accusé immédiat à t = 0 ms (l'utilisateur sait tout de suite que l'Orchestrateur agit)
+            yield emit_status("🧭 **Orchestrateur Nexus** — Analyse de votre demande...\n")
+
+            # Lecture légère des chaînes disponibles du tenant
+            with SessionLocal() as sdb:
+                chains_meta = [
+                    {"id": c.id, "name": c.name, "category": c.category, "description": c.description, "status": c.status, "nodes": c.nodes}
+                    for c in sdb.query(AgentChain).filter(AgentChain.tenant_id == tenant_id).all()
+                ]
+                has_any_chains = bool(chains_meta)
+
+            # 2. Routage Boss (si model est "nexus" / "auto" / "boss" / vide)
+            boss_decision: Optional[Dict[str, Any]] = None
+            if req_model_low in ("", "nexus", "nexus-auto", "auto", "boss"):
+                rt_t0 = time.perf_counter()
+                rt_task = asyncio.create_task(
+                    route_request_via_boss(
+                        prompt=prompt,
+                        tier_id=active_tier_id,
+                        has_tools=False,
+                        tool_names=[],
+                        has_chains=has_any_chains,
+                    )
+                )
+                try:
+                    while not rt_task.done():
+                        done_s, _ = await asyncio.wait({rt_task}, timeout=3.5)
+                        if not done_s:
+                            yield emit_status(f"⏳ **Orchestrateur** — Routage en attente de la VRAM GPU ({int(time.perf_counter() - rt_t0)} s)...\n")
+                    boss_decision = rt_task.result()
+                except BaseException:
+                    rt_task.cancel()
+                    raise
+
+            # 3. Résolution de la cible : agent écosystème vs chaîne vs Boss direct
+            boss_routed_key = (
+                boss_decision["target"]
+                if (boss_decision and boss_decision.get("target") not in ("chain", "direct"))
+                else ""
+            )
+            eco_agent = (
+                get_ecosystem_agent(boss_routed_key)
+                if boss_routed_key
+                else (get_ecosystem_agent(req_model_raw) if req_model_raw else None)
+            )
+
+            # --- BRANCHE A : AGENT SPÉCIALISÉ ÉCOSYSTÈME ---
+            if eco_agent is not None:
+                resolved_ag = resolve_agent_for_tier(eco_agent, active_tier_id)
+                used_model = (payload_model_override or resolved_ag["recommended_model"]).strip()
+                boss_now = (
+                    (boss_decision.get("boss_model") if boss_decision else None)
+                    or (get_configured_orchestrator() or "").strip()
+                )
+
+                async with httpx.AsyncClient(timeout=420.0, verify=False, trust_env=False) as client:
+                    avail = await get_installed_models_cached(client)
+                    if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
+                        used_model = boss_now if (boss_now and boss_now in avail) else avail[0]
+
+                    model_label_out = (
+                        f"boss:{boss_decision['boss_model']}->{eco_agent['key']}@{used_model}"
+                        if boss_decision
+                        else f"{eco_agent['key']}@{used_model}"
+                    )
+                    cur_model = model_label_out
+
+                    if boss_decision:
+                        yield emit_status(
+                            f"🎯 **Décision Boss** (`{boss_decision['boss_model']}` · {boss_decision['routing_ms']} ms) "
+                            f"→ **{resolved_ag['name']}** (`{used_model}`)\n",
+                            model_label_out,
+                        )
+                    else:
+                        yield emit_status(f"🎯 **Agent sélectionné** — **{resolved_ag['name']}** (`{used_model}`)\n", model_label_out)
+
+                    # RAG documentaire réel si activé
+                    rag_ctx = ""
+                    if resolved_ag["use_rag"] and "source :" not in prompt.lower() and "sources officielles" not in prompt.lower():
+                        yield emit_status("📚 **Salle d'archives (`bge-m3`)** — Recherche dans les documents internes...\n", model_label_out)
+                        try:
+                            with SessionLocal() as sdb:
+                                tenant_obj = sdb.query(Tenant).filter(Tenant.id == tenant_id).first()
+                                if tenant_obj:
+                                    rag_res = await search_tenant_documents(tenant_obj, prompt, top_k=4)
+                                    hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.42]
+                                    if hits:
+                                        rag_ctx = "\n\n".join(f"[Source : {h['source']}]\n{h['text']}" for h in hits)
+                                        yield emit_status(f"   ✓ {len(hits)} extrait(s) pertinent(s) trouvé(s)\n", model_label_out)
+                                    else:
+                                        yield emit_status("   • Aucun document spécifique trouvé — réponse prudente sans invention\n", model_label_out)
+                        except Exception:
+                            pass
+
+                    sys_p = resolved_ag["system_prompt"]
+                    if rag_ctx:
+                        sys_p += f"\n\nExtraits sources internes :\n{rag_ctx}"
+                    elif eco_agent["key"] == "agent-rag-support" and "source" not in prompt.lower() and "extrait" not in prompt.lower():
+                        sys_p = (
+                            "Tu es un conseiller support client rigoureux et professionnel. "
+                            "Aucun document interne spécifique n'est joint à ce ticket : "
+                            "rédige une réponse support claire, polie et concise qui reprend explicitement le sujet du client "
+                            "(ex. diagnostic matériel/logiciel, vérifications alimentation/connexions/logs) "
+                            "sans jamais inventer de référence de manuel, d'IP, de prix ou de délai."
+                        )
+
+                    ollama_msgs = [{"role": "system", "content": sys_p}] + [
+                        {"role": m["role"], "content": m["content"]}
+                        for m in normalized_msgs
+                        if m["role"] in ("user", "assistant") and m["content"]
+                    ]
+
+                    # Information claire sur la stratégie GPU (parallèle vs relais exclusif)
+                    is_heavy = needs_exclusive_vram_relay(boss_now, used_model)
+                    if is_heavy:
+                        yield emit_status(
+                            f"🔄 **Relais VRAM GPU** — Libération du Boss et chargement de `{used_model}` à 100 % GPU...\n",
+                            model_label_out,
+                        )
+                    elif used_model != boss_now:
+                        yield emit_status(
+                            f"⚡ **Mode parallèle GPU** — `{used_model}` cohabite avec le Boss en VRAM\n",
+                            model_label_out,
+                        )
+
+                    need_json = bool(resolved_ag["expect_json"] or payload_expect_json)
+                    chat_req: Dict[str, Any] = {
+                        "model": used_model,
+                        "stream": not need_json,
+                        "think": False,
+                        "messages": ollama_msgs,
+                        "options": {
+                            "temperature": resolved_ag["temperature"],
+                            "num_predict": eff_max_tokens,
+                        },
+                    }
+                    if need_json:
+                        chat_req["format"] = "json"
+
+                    tok_in = 0
+                    tok_out = 0
+                    eval_ns = 0
+                    full_content = ""
+
+                    # Acquisition du bail VRAM avec heartbeat live si une autre requête lourde occupe le GPU
+                    lease_ctx = vram_coordinator.acquire(used_model, boss_now)
+                    lease_t0 = time.perf_counter()
+                    enter_task = asyncio.create_task(lease_ctx.__aenter__())
+                    try:
+                        while not enter_task.done():
+                            done_s, _ = await asyncio.wait({enter_task}, timeout=3.5)
+                            if not done_s:
+                                yield emit_status(
+                                    f"⏳ **File GPU** — Préparation VRAM pour `{used_model}` ({int(time.perf_counter() - lease_t0)} s)...\n",
+                                    model_label_out,
+                                )
+                        await enter_task
+                    except BaseException:
+                        enter_task.cancel()
+                        raise
+
+                    try:
+                        if need_json:
+                            # Agents JSON stricts (Finance/ERP) : génération + garde-fous déterministes TVA/SKU avec heartbeat
+                            gen_t0 = time.perf_counter()
+                            yield emit_status(f"⚙️ **{resolved_ag['name']}** — Extraction & vérification JSON en cours...\n", model_label_out)
+                            post_task = asyncio.create_task(client.post("http://127.0.0.1:11434/api/chat", json=chat_req))
+                            try:
+                                while not post_task.done():
+                                    done_s, _ = await asyncio.wait({post_task}, timeout=3.5)
+                                    if not done_s:
+                                        yield emit_status(
+                                            f"⏳ **GPU** — Inférence `{used_model}` en cours ({int(time.perf_counter() - gen_t0)} s)...\n",
+                                            model_label_out,
+                                        )
+                                r = post_task.result()
+                            except BaseException:
+                                post_task.cancel()
+                                raise
+                            if r.status_code != 200:
+                                yield emit_content(f"Erreur moteur local (Ollama HTTP {r.status_code}).", model_label_out)
+                            else:
+                                data = r.json()
+                                msg_obj = data.get("message") or {}
+                                raw_txt = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "")
+                                full_content = apply_skill_guardrails(raw_txt, resolved_ag["skills"], user_input=prompt, label=resolved_ag["name"])
+                                tok_in = int(data.get("prompt_eval_count") or 0)
+                                tok_out = int(data.get("eval_count") or max(1, len(full_content) // 4))
+                                eval_ns = int(data.get("eval_duration") or 0)
+                                yield emit_status("✅ **Validation terminée** — Envoi de la réponse structurée.\n", model_label_out)
+                                yield emit_content(full_content, model_label_out)
+                        else:
+                            # Streaming LIVE token-par-token depuis Ollama !
+                            gen_t0 = time.perf_counter()
+                            stream_ctx = client.stream("POST", "http://127.0.0.1:11434/api/chat", json=chat_req)
+                            s_enter = asyncio.create_task(stream_ctx.__aenter__())
+                            try:
+                                while not s_enter.done():
+                                    done_s, _ = await asyncio.wait({s_enter}, timeout=3.5)
+                                    if not done_s:
+                                        yield emit_status(
+                                            f"⏳ **GPU** — Chargement de `{used_model}` en VRAM ({int(time.perf_counter() - gen_t0)} s)...\n",
+                                            model_label_out,
+                                        )
+                                resp = s_enter.result()
+                            except BaseException:
+                                s_enter.cancel()
+                                raise
+
+                            try:
+                                if resp.status_code != 200:
+                                    yield emit_content(f"Erreur moteur local (Ollama HTTP {resp.status_code}).", model_label_out)
+                                else:
+                                    line_iter = resp.aiter_lines().__aiter__()
+                                    got_first_token = False
+                                    in_think_tag = False
+                                    buf_chunks: List[str] = []
+                                    while True:
+                                        nxt = asyncio.create_task(line_iter.__anext__())
+                                        try:
+                                            while not nxt.done():
+                                                done_s, _ = await asyncio.wait({nxt}, timeout=3.5)
+                                                if not done_s and not got_first_token:
+                                                    yield emit_status(
+                                                        f"⏳ **GPU** — Chargement / pré-calcul `{used_model}` ({int(time.perf_counter() - gen_t0)} s)...\n",
+                                                        model_label_out,
+                                                    )
+                                            line = nxt.result()
+                                        except StopAsyncIteration:
+                                            break
+                                        except BaseException:
+                                            nxt.cancel()
+                                            raise
+
+                                        if not line:
+                                            continue
+                                        try:
+                                            ev = json.loads(line)
+                                        except Exception:
+                                            continue
+                                        msg_ev = ev.get("message") or {}
+                                        tok_txt = msg_ev.get("content") or ""
+                                        think_txt = msg_ev.get("thinking") or ""
+                                        if think_txt:
+                                            yield emit_status(think_txt, model_label_out)
+                                        if tok_txt:
+                                            if not got_first_token:
+                                                got_first_token = True
+                                                yield emit_status(
+                                                    f"✍️ **{resolved_ag['name']}** (`{used_model}`) — Rédaction en direct...\n",
+                                                    model_label_out,
+                                                )
+                                            # Route d'éventuelles balises <think>...</think> (ex. deepseek-r1) vers reasoning_content
+                                            seg = tok_txt
+                                            if "<think>" in seg:
+                                                in_think_tag = True
+                                                seg = seg.replace("<think>", "")
+                                            if "</think>" in seg:
+                                                before_end, after_end = seg.split("</think>", 1)
+                                                if before_end:
+                                                    yield emit_status(before_end, model_label_out)
+                                                in_think_tag = False
+                                                seg = after_end
+                                            if seg:
+                                                if in_think_tag:
+                                                    yield emit_status(seg, model_label_out)
+                                                else:
+                                                    buf_chunks.append(seg)
+                                                    yield emit_content(seg, model_label_out)
+                                        if ev.get("done"):
+                                            tok_in = int(ev.get("prompt_eval_count") or 0)
+                                            tok_out = int(ev.get("eval_count") or max(1, sum(len(c) for c in buf_chunks) // 4))
+                                            eval_ns = int(ev.get("eval_duration") or 0)
+                                            break
+                                    full_content = "".join(buf_chunks)
+                            finally:
+                                await stream_ctx.__aexit__(None, None, None)
+                    finally:
+                        await lease_ctx.__aexit__(None, None, None)
+
+                    latency_ms = int((time.perf_counter() - t0) * 1000)
+                    tps = round(tok_out / (eval_ns / 1e9), 1) if eval_ns > 0 else round(tok_out / max(0.05, latency_ms / 1000.0), 1)
+                    with SessionLocal() as sdb:
+                        _record_inbound_telemetry(
+                            db=sdb,
+                            tenant_id=tenant_id,
+                            node_id=eco_agent["key"],
+                            event_type="inbound_agent",
+                            latency_ms=latency_ms,
+                            tokens_in=tok_in,
+                            tokens_out=tok_out,
+                            tokens_per_sec=tps,
+                        )
+                        log_audit(
+                            sdb,
+                            f"api:{key_label}",
+                            "INBOUND_AGENT_CALL",
+                            "ecosystem_agent",
+                            eco_agent["key"],
+                            tenant_id,
+                            status_code=200,
+                            latency_ms=latency_ms,
+                            detail=f"agent={eco_agent['key']}, model={used_model}, tier={active_tier_id}, stream=live",
+                        )
+
+                    yield _sse_chunk(
+                        cid,
+                        created,
+                        model_label_out,
+                        finish_reason="stop",
+                        usage={"prompt_tokens": tok_in, "completion_tokens": tok_out, "total_tokens": tok_in + tok_out},
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
+
+            # --- BRANCHE B : CHAÎNE MULTI-AGENTS ---
+            matched_chain_id: Optional[str] = None
+            matched_chain_name = ""
+            if payload_chain_id:
+                for cm in chains_meta:
+                    if cm["id"] == payload_chain_id:
+                        matched_chain_id, matched_chain_name = cm["id"], cm["name"]
+                        break
+            elif boss_decision and boss_decision.get("target") == "chain" and chains_meta:
+                with SessionLocal() as sdb:
+                    ch_objs = sdb.query(AgentChain).filter(AgentChain.tenant_id == tenant_id).all()
+                    best_ch = _select_best_chain_for_prompt(ch_objs, prompt)
+                    if best_ch:
+                        matched_chain_id, matched_chain_name = best_ch.id, best_ch.name
+            elif req_model_raw:
+                for cm in chains_meta:
+                    if cm["id"].lower() == req_model_low or (cm["name"] or "").lower() == req_model_low:
+                        matched_chain_id, matched_chain_name = cm["id"], cm["name"]
+                        break
+
+            if matched_chain_id is not None:
+                chain_label = (
+                    f"boss:{boss_decision['boss_model']}->{matched_chain_id}"
+                    if boss_decision
+                    else matched_chain_id
+                )
+                cur_model = chain_label
+                yield emit_status(
+                    f"🔗 **Chaîne multi-agents** « {matched_chain_name or matched_chain_id} » — Lancement des étapes...\n",
+                    chain_label,
+                )
+                boss_ref = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
+
+                async def _run_chain_bg() -> Dict[str, Any]:
+                    with SessionLocal() as sdb:
+                        ch_obj = sdb.query(AgentChain).filter(AgentChain.id == matched_chain_id).first()
+                        if not ch_obj:
+                            return {"final_output": "Chaîne introuvable.", "total_tokens": 0}
+                        async with vram_coordinator.acquire(ch_obj.id, boss_ref, force_exclusive=True):
+                            return await execute_chain_real(db=sdb, chain=ch_obj, user_input=prompt, max_tokens=eff_max_tokens)
+
+                ch_t0 = time.perf_counter()
+                ch_task = asyncio.create_task(_run_chain_bg())
+                try:
+                    while not ch_task.done():
+                        done_s, _ = await asyncio.wait({ch_task}, timeout=4.0)
+                        if not done_s:
+                            yield emit_status(
+                                f"⏳ **Chaîne multi-agents** — Exécution en cours ({int(time.perf_counter() - ch_t0)} s)...\n",
+                                chain_label,
+                            )
+                    res_ch = ch_task.result()
+                except BaseException:
+                    ch_task.cancel()
+                    raise
+
+                out_txt = res_ch.get("final_output") or ""
+                tot_tok = int(res_ch.get("total_tokens") or 0)
+                yield emit_status(f"✅ **Chaîne terminée** ({tot_tok} tokens)\n", chain_label)
+                yield emit_content(out_txt, chain_label)
+                yield _sse_chunk(
+                    cid,
+                    created,
+                    chain_label,
+                    finish_reason="stop",
+                    usage={"prompt_tokens": max(1, tot_tok // 3), "completion_tokens": max(1, tot_tok - tot_tok // 3), "total_tokens": tot_tok},
+                )
+                yield "data: [DONE]\n\n"
+                return
+
+            # --- BRANCHE C : RÉPONSE DIRECTE PAR LE BOSS (STREAMING LIVE) ---
+            used_model = (
+                req_model_raw
+                if (req_model_raw and ":" in req_model_raw)
+                else (
+                    (boss_decision.get("boss_model") if boss_decision else None)
+                    or get_configured_orchestrator()
+                    or "qwen3.5:9b-q4_K_M"
+                )
+            )
+            cur_model = used_model
+            if boss_decision:
+                yield emit_status(
+                    f"🎯 **Décision Boss** (`{used_model}` · {boss_decision['routing_ms']} ms) — Réponse directe en cours...\n",
+                    used_model,
+                )
+            else:
+                yield emit_status(f"⚡ **Modèle `{used_model}`** — Génération en direct...\n", used_model)
+
+            # RAG léger si pertinent
+            rag_ctx = ""
+            try:
+                with SessionLocal() as sdb:
+                    tenant_obj = sdb.query(Tenant).filter(Tenant.id == tenant_id).first()
+                    if tenant_obj:
+                        rag_res = await search_tenant_documents(tenant_obj, prompt, top_k=3)
+                        hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.45]
+                        if hits:
+                            rag_ctx = "\n\n".join(f"[{h['source']}]\n{h['text']}" for h in hits)
+                            yield emit_status(f"📚 **Salle d'archives (`bge-m3`)** — {len(hits)} extrait(s) injecté(s)\n", used_model)
+            except Exception:
+                pass
+
+            sys_prompt = (
+                "Tu es Nexus, un assistant IA local précis, utile et concis qui répond en français.\n"
+                "Règles :\n"
+                "- Réponds directement à la question de l'utilisateur en tenant compte de tout l'historique de la conversation.\n"
+                "- Si des documents de la Salle d'archives sont fournis ci-dessous et répondent à la question, utilise-les exactement.\n"
+                "- Si la question porte sur une entreprise ou un client absent des documents, dis simplement que tu n'as pas l'information.\n"
+                "- Ne révèle jamais de clés API ni de secrets."
+            )
+            if rag_ctx:
+                sys_prompt += f"\n\nDocuments pertinents de la Salle d'archives :\n{rag_ctx}"
+
+            ollama_messages = [{"role": "system", "content": sys_prompt}] + [
+                {"role": m["role"], "content": m["content"]}
+                for m in normalized_msgs
+                if m["role"] in ("user", "assistant") and m["content"]
+            ]
+            boss_ref = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
+
+            async with vram_coordinator.acquire(used_model, boss_ref):
+                async with httpx.AsyncClient(timeout=180.0, verify=False, trust_env=False) as client:
+                    async with client.stream(
+                        "POST",
+                        "http://127.0.0.1:11434/api/chat",
+                        json={
+                            "model": used_model,
+                            "messages": ollama_messages,
+                            "stream": True,
+                            "think": False,
+                            "options": {
+                                "temperature": payload_temperature if payload_temperature is not None else 0.2,
+                                "num_predict": eff_max_tokens,
+                            },
+                        },
+                    ) as resp:
+                        async for line in resp.aiter_lines():
+                            if not line:
+                                continue
+                            try:
+                                ev = json.loads(line)
+                            except Exception:
+                                continue
+                            tok_txt = (ev.get("message") or {}).get("content") or ""
+                            if tok_txt:
+                                yield emit_content(tok_txt, used_model)
+                            if ev.get("done"):
+                                break
+
+            yield _sse_chunk(cid, created, used_model, finish_reason="stop")
+            yield "data: [DONE]\n\n"
+        except Exception as exc:
+            yield emit_status(f"⚠️ Erreur orchestrateur : {type(exc).__name__}\n")
+            yield emit_content(f"Une erreur est survenue lors du traitement ({type(exc).__name__}).")
+            yield _sse_chunk(cid, created, cur_model, finish_reason="stop")
+            yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.post("/v1/chat/completions", summary="Exécuter une chaîne Nexus via l'API OpenAI-compatible")
 async def openai_chat_completions(
     payload: ChatCompletionRequest,
@@ -667,6 +1222,29 @@ async def openai_chat_completions(
     is_meta_task = _is_webui_meta_task(prompt)
     if is_meta_task:
         eff_max_tokens = min(eff_max_tokens, 160)
+
+    # --- MODE STREAMING LIVE ORCHESTRÉ (Open WebUI / clients SSE) ---
+    # Retourne immédiatement un flux SSE (< 20 ms) qui informe l'utilisateur en direct dans
+    # `delta.reasoning_content` (décision Boss, RAG, relais VRAM, chargement GPU) puis streame
+    # la réponse mot-à-mot en direct.
+    if payload.stream and not has_tools and not is_meta_task and not _is_small_talk(prompt):
+        return _live_orchestrated_sse_response(
+            tenant_id=key_obj.tenant_id,
+            key_label=key_obj.label,
+            prompt=prompt,
+            normalized_msgs=normalized_msgs,
+            req_model_raw=req_model_raw,
+            active_tier_id=active_tier_id,
+            eff_max_tokens=eff_max_tokens,
+            payload_temperature=payload.temperature,
+            payload_model_override=payload.nexus_model_override,
+            payload_chain_id=payload.nexus_chain_id,
+            payload_expect_json=bool(
+                payload.response_format and payload.response_format.get("type") == "json_object"
+            ),
+            t0=t0,
+        )
+
     if req_model_low in ("", "nexus", "nexus-auto", "auto", "boss") and not has_tool_results:
         if is_meta_task:
             boss_decision = None  # Réponse rapide directe sur le Boss chaud (titre/tags Open WebUI)
