@@ -45,12 +45,16 @@ _FORGET_ALL_RE = re.compile(
 _STOP_WORDS_TAIL = {"et", "mais", "ou", "donc", "car", "pour", "avec", "sans", "dans", "sur", "qui", "que", "quoi", "tu", "je"}
 
 
-def _clean_entity(raw: str) -> str:
+def _clean_entity(raw: str, capitalize_proper: bool = False) -> str:
     txt = re.split(r"[,.;:!?\n]", (raw or "").strip())[0].strip()
     words = txt.split()
     while words and words[-1].lower() in _STOP_WORDS_TAIL:
         words.pop()
-    return " ".join(words).strip()
+    res = " ".join(words).strip()
+    if capitalize_proper and res and res == res.lower():
+        res = "-".join(p.capitalize() for p in res.split("-"))
+        res = " ".join(p[0].upper() + p[1:] if p else p for p in res.split())
+    return res
 
 
 def _memory_path(tenant_id: str, base_dir: Optional[Path] = None) -> Path:
@@ -105,7 +109,7 @@ def extract_and_update_memory(
     for pat in _NAME_PATTERNS:
         m = pat.search(text)
         if m:
-            cand = _clean_entity(m.group(1))
+            cand = _clean_entity(m.group(1), capitalize_proper=True)
             if cand and len(cand) >= 2 and cand.lower() not in {"comment", "qui", "quoi", "pas", "plus"}:
                 if profile.get("name") != cand:
                     profile["name"] = cand
@@ -116,7 +120,7 @@ def extract_and_update_memory(
     for pat in _CITY_PATTERNS:
         m = pat.search(text)
         if m:
-            cand = _clean_entity(m.group(1))
+            cand = _clean_entity(m.group(1), capitalize_proper=True)
             if cand and len(cand) >= 2 and cand.lower() not in {"ici", "là", "maison", "bureau"}:
                 if profile.get("city") != cand:
                     profile["city"] = cand
@@ -148,6 +152,21 @@ def extract_and_update_memory(
         save_memory(tenant_id, mem, base_dir=base_dir)
 
     return updates
+
+
+def sync_memory_from_messages(
+    tenant_id: str,
+    messages: List[Dict[str, str]],
+    base_dir: Optional[Path] = None,
+) -> List[str]:
+    """Parcourt les messages utilisateur de la conversation pour persister tout fait non encore enregistré."""
+    all_updates: List[str] = []
+    for m in messages:
+        if m.get("role") == "user" and (m.get("content") or "").strip():
+            upd = extract_and_update_memory(tenant_id, m["content"], base_dir=base_dir)
+            if upd:
+                all_updates.extend(upd)
+    return all_updates
 
 
 def get_remembered_city(tenant_id: str, base_dir: Optional[Path] = None) -> str:

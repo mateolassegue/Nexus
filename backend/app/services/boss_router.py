@@ -58,8 +58,9 @@ BOSS_ROUTING_SYSTEM_PROMPT = (
     "- agent-erp : brouillon JSON commande ERP/Odoo avec SKU\n"
     "- agent-analyst : synthétiser réunion/rapport en Décisions/Actions/Risques\n"
     "- agent-web-search : météo du jour, actualités récentes, recherche internet / temps réel\n"
+    "- agent-reasoner : énigme logique, question piège, calcul mathématique, probabilité, déduction\n"
     "- chain : workflow explicitement multi-étapes/multi-agents\n"
-    "- direct : salutation, question personnelle (mémoire) ou question générale simple"
+    "- direct : salutation, question personnelle (mémoire) ou culture générale simple"
 )
 
 SHORT_TARGET_ALIASES = {
@@ -83,6 +84,11 @@ SHORT_TARGET_ALIASES = {
     "météo": "agent-web-search",
     "actualite": "agent-web-search",
     "internet": "agent-web-search",
+    "reasoner": "agent-reasoner",
+    "logic": "agent-reasoner",
+    "logique": "agent-reasoner",
+    "math": "agent-reasoner",
+    "maths": "agent-reasoner",
 }
 
 _CHAIN_EXPLICIT_RE = re.compile(
@@ -95,6 +101,13 @@ _WEB_REALTIME_RE = re.compile(
     r"cherche[rz]?\s+sur\s+(?:le\s+web|internet|google)|recherche\s+(?:web|internet)|"
     r"actualit[ée]s?\s+(?:d['’]aujourd|du\s+jour|r[ée]centes?|en\s+france|ia|tech)|"
     r"derni[èe]res?\s+nouvelles?|weather|forecast)\b",
+    re.IGNORECASE,
+)
+
+_LOGIC_RIDDLE_RE = re.compile(
+    r"(\bcombien\b.{0,60}\b(?:si\b|reste|amput|emput|double|course|place|position|rang)\b|"
+    r"\bsi\s+je\s+(?:double|d[ée]passe|perds|gagne|donne|enl[èe]ve)\b|"
+    r"\b([ée]nigme|casse[- ]t[êe]te|pi[èe]ge\s+logique|probl[èe]me\s+de\s+logique|probabilit[ée]|[ée]quation)\b)",
     re.IGNORECASE,
 )
 
@@ -409,6 +422,8 @@ def fast_pre_route(
         return "chain", "fast-path:explicit-chain"
     if _WEB_REALTIME_RE.search(prompt or ""):
         return "agent-web-search", "fast-path:web-realtime"
+    if _LOGIC_RIDDLE_RE.search(prompt or ""):
+        return "agent-reasoner", "fast-path:logic-reasoning"
     return None
 
 

@@ -214,6 +214,7 @@ AVAILABLE_SKILLS: Dict[str, str] = {
     "legal_review": "Analyse de clauses contractuelles & conformité RGPD",
     "synthesis": "Synthèse exécutive, comptes-rendus et plans d'action",
     "web_search": "Recherche web & météo en temps réel (Open-Meteo, News RSS, Wikipedia)",
+    "reasoning": "Raisonnement logique pas-à-pas, maths et énigmes (DeepSeek-R1)",
 }
 
 # ---------------------------------------------------------------------------
@@ -560,6 +561,38 @@ ECOSYSTEM_AGENTS: List[Dict[str, Any]] = [
         },
         "benchmark_prompt": "Donne-moi la météo d'aujourd'hui à Paris.",
         "expected_keywords": ["Paris", "°C"],
+        "expect_json": False,
+    },
+    {
+        "key": "agent-reasoner",
+        "name": "Raisonnement & Logique",
+        "pole": "Direction & Veille",
+        "node_type": "agent",
+        "role": "Résolution rigoureuse d'énigmes logiques, maths, déductions et questions pièges",
+        "skills": ["reasoning", "synthesis"],
+        "use_rag": False,
+        "temperature": 0.1,
+        "system_prompt": (
+            "Tu es l'expert en raisonnement logique, mathématiques et bon sens de Nexus. "
+            "Ne te fais JAMAIS piéger par les fautes d'orthographe, les doubles négations ou les énoncés trompeurs. "
+            "Avant de conclure, vérifie rigoureusement l'état initial et l'effet réel de chaque événement étape par étape "
+            "(ex. un événement concernant quelqu'un derrière toi ne change pas ton rang ; si rien n'est retiré, le total initial reste intact). "
+            "Donne toujours la valeur numérique exacte quand la question demande « combien », de façon claire et concise en français."
+        ),
+        "models_by_tier": {
+            "T1": "lfm3:1.7b",
+            "T2": "qwen3.5:4b",
+            "T3": "qwen3.5:4b",
+            "T4": "qwen3.5:9b-q4_K_M",
+            "T5": "qwen3.5:9b-q4_K_M",
+            "T6": "mistral-small:24b",
+            "T7": "mistral-small:24b",
+            "T8": "mistral-small:24b",
+            "T9": "llama3.3:70b",
+            "T10": "llama3.3:70b",
+        },
+        "benchmark_prompt": "Si je double le 2ème dans une course et que le 3ème abandonne, quelle est ma position ?",
+        "expected_keywords": ["2"],
         "expect_json": False,
     },
 ]

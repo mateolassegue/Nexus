@@ -22,15 +22,6 @@ _WEATHER_RE = re.compile(
     re.IGNORECASE,
 )
 
-_CITY_IN_QUERY_RE = re.compile(
-    r"(?:m[ée]t[ée]o|temp[ée]rature|temps(?:\s+qu['’]il\s+fait)?|weather|forecast)\s+(?:aujourd['’]hui\s+|demain\s+|actuelle\s+|du\s+jour\s+)?(?:[àa]|de|d['’]|sur|in|for)\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ][A-ZÀ-ÖØ-Ýa-zà-öø-ÿ\-'’ ]{1,32})",
-    re.IGNORECASE,
-)
-
-_CITY_TRAILING_RE = re.compile(
-    r"\b(?:[àa]|sur|in)\s+([A-ZÀ-ÖØ-Ý][A-ZÀ-ÖØ-Ýa-zà-öø-ÿ\-]{1,28}(?:\s+[A-ZÀ-ÖØ-Ýa-zà-öø-ÿ\-]{2,20})?)\b"
-)
-
 _WMO_CODES_FR: Dict[int, str] = {
     0: "Ciel dégagé",
     1: "Principalement dégagé",
@@ -55,10 +46,32 @@ _WMO_CODES_FR: Dict[int, str] = {
     99: "Orage avec forte grêle",
 }
 
-_STOP_CITY_WORDS = {
-    "aujourd", "aujourd'hui", "demain", "maintenant", "ce", "jour", "soir", "matin",
-    "semaine", "france", "ici", "moi", "stp", "svp", "merci",
+_CITY_ALIASES: Dict[str, str] = {
+    "londre": "Londres",
+    "london": "Londres",
+    "marseil": "Marseille",
+    "bruxelle": "Bruxelles",
+    "geneve": "Genève",
+    "new york": "New York",
+    "st etienne": "Saint-Étienne",
+    "saint etienne": "Saint-Étienne",
+    "aix": "Aix-en-Provence",
+    "strasbourg": "Strasbourg",
 }
+
+_STOP_CITY_WORDS = {
+    "aujourd", "aujourd'hui", "aujoud'hui", "aujourdhui", "aujoudhui",
+    "demain", "maintenant", "actuellement", "ce", "jour", "soir", "matin",
+    "semaine", "ici", "moi", "stp", "svp", "merci", "s'il", "plait", "plaît",
+    "fait", "il", "quel", "quelle", "temps", "meteo", "météo", "et", "pour",
+    "en", "ce", "moment",
+}
+
+_CITY_PREP_RE = re.compile(
+    r"(?:\b(?:à|a|pour|sur|en|dans|de|in|for)\s+|\bd['’])"
+    r"([a-zà-öø-ÿ][a-zà-öø-ÿ\-'’ ]{1,36})",
+    re.IGNORECASE,
+)
 
 
 def is_weather_query(query: str) -> bool:
@@ -66,15 +79,39 @@ def is_weather_query(query: str) -> bool:
 
 
 def extract_city_from_query(query: str, default_city: str = "Paris") -> str:
-    """Extrait une ville d'une requête météo, avec fallback sur la ville mémorisée ou Paris."""
+    """Extrait une ville d'une requête météo (minuscules, sans accents, fautes de frappe, suivis)."""
     text = (query or "").strip()
-    for pat in (_CITY_IN_QUERY_RE, _CITY_TRAILING_RE):
-        m = pat.search(text)
-        if m:
-            raw = re.split(r"[,.;:!?\n]", m.group(1))[0].strip()
-            words = [w for w in raw.split() if w.lower().strip("’'") not in _STOP_CITY_WORDS]
-            if words:
-                return " ".join(words[:3])
+    candidates: List[str] = []
+    for m in _CITY_PREP_RE.finditer(text):
+        raw = re.split(r"[,.;:!?\n]", m.group(1))[0].strip()
+        words = []
+        for w in raw.split():
+            low = w.lower().replace("’", "'").strip("'\"- ")
+            if low in _STOP_CITY_WORDS or low.startswith("aujoud") or low.startswith("aujourd"):
+                break
+            words.append(w.strip("'\" "))
+        if words:
+            cand = " ".join(words[:3]).strip()
+            low_c = cand.lower()
+            if low_c not in _STOP_CITY_WORDS and len(low_c) >= 2:
+                candidates.append(_CITY_ALIASES.get(low_c, cand))
+
+    if candidates:
+        # Préfère le dernier candidat valide (ex. "quelle météo fait il a londre aujourd'hui" -> "Londres")
+        return candidates[-1]
+
+    # Suivi très court contenant juste un nom de ville ("londre ?", "et lyon ?")
+    stripped = re.sub(r"^(?:et\s+|pour\s+|à\s+|a\s+|sur\s+)+", "", text, flags=re.IGNORECASE)
+    stripped = re.split(r"[,.;:!?\n]", stripped)[0].strip()
+    words = [
+        w for w in stripped.split()
+        if w.lower().replace("’", "'") not in _STOP_CITY_WORDS
+    ]
+    if 1 <= len(words) <= 2 and len(text) <= 32:
+        cand = " ".join(words)
+        if len(cand) >= 3 and not is_weather_query(cand):
+            return _CITY_ALIASES.get(cand.lower(), cand)
+
     return (default_city or "").strip() or "Paris"
 
 
@@ -212,7 +249,8 @@ async def _fetch_ddg_instant(client: httpx.AsyncClient, query: str) -> List[str]
 
 async def fetch_live_web_context(query: str, default_city: str = "Paris") -> Dict[str, Any]:
     """Récupère les informations web/météo en direct pour `agent-web-search`."""
-    async with httpx.AsyncClient(timeout=6.0, follow_redirects=True, trust_env=False) as client:
+    transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, trust_env=False, transport=transport) as client:
         # 1. Requête météo en direct (Open-Meteo)
         if is_weather_query(query):
             city = extract_city_from_query(query, default_city=default_city)

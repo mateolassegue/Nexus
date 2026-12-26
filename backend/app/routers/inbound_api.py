@@ -55,8 +55,9 @@ from app.services.user_memory import (
     extract_and_update_memory,
     format_memory_prompt_block,
     get_remembered_city,
+    sync_memory_from_messages,
 )
-from app.services.web_search import fetch_live_web_context
+from app.services.web_search import fetch_live_web_context, is_weather_query
 from app.services.ws_manager import ws_manager
 
 
@@ -73,6 +74,29 @@ def _extract_client_system_context(normalized_msgs: List[Dict[str, str]]) -> str
     if len(joined) > 2500:
         joined = joined[:2500]
     return f"\n\nContexte système transmis par le client :\n{joined}"
+
+
+_SHORT_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:et\s+pour|et\s+[àa]|et\s+a|et\s+sur|et\s+en|et\s+demain|et\b|pour\b|[àa]\b|sinon\b|plut[ôo]t\b)",
+    re.IGNORECASE,
+)
+
+
+def _resolve_effective_query(prompt: str, normalized_msgs: List[Dict[str, str]]) -> str:
+    """Résout les relances courtes (ex. « et pour londre ? » après une question météo)."""
+    clean = (prompt or "").strip()
+    if len(clean) > 48 or not _SHORT_FOLLOWUP_RE.match(clean):
+        return clean
+    prev_users = [
+        (m.get("content") or "").strip()
+        for m in normalized_msgs
+        if m.get("role") == "user" and (m.get("content") or "").strip()
+    ]
+    if len(prev_users) >= 2:
+        prev_q = prev_users[-2]
+        if is_weather_query(prev_q):
+            return f"météo {clean}"
+    return clean
 
 
 def _select_best_chain_for_prompt(chains: List[AgentChain], prompt: str) -> Optional[AgentChain]:
@@ -719,9 +743,10 @@ def _live_orchestrated_sse_response(
             return _sse_chunk(cid, created, model_label or cur_model, content=txt, role=r_val)
 
         try:
-            # 1. Accusé immédiat à t = 0 ms + mise à jour/lecture de la mémoire utilisateur persistante
+            # 1. Accusé immédiat à t = 0 ms + synchronisation mémoire utilisateur sur tout l'historique
             yield emit_status("🧭 **Orchestrateur Nexus** — Analyse de votre demande...\n")
-            mem_updates = extract_and_update_memory(tenant_id, prompt)
+            effective_prompt = _resolve_effective_query(prompt, normalized_msgs)
+            mem_updates = sync_memory_from_messages(tenant_id, normalized_msgs)
             mem_block, mem_count = format_memory_prompt_block(tenant_id)
             client_sys_ctx = _extract_client_system_context(normalized_msgs)
             if mem_updates:
@@ -743,7 +768,7 @@ def _live_orchestrated_sse_response(
                 rt_t0 = time.perf_counter()
                 rt_task = asyncio.create_task(
                     route_request_via_boss(
-                        prompt=prompt,
+                        prompt=effective_prompt,
                         tier_id=active_tier_id,
                         has_tools=False,
                         tool_names=[],
@@ -808,7 +833,7 @@ def _live_orchestrated_sse_response(
                         yield emit_status("🌐 **Recherche Web temps réel** — Interrogation des sources en direct...\n", model_label_out)
                         try:
                             mem_city = get_remembered_city(tenant_id) or "Paris"
-                            web_res = await fetch_live_web_context(prompt, default_city=mem_city)
+                            web_res = await fetch_live_web_context(effective_prompt, default_city=mem_city)
                             web_ctx = web_res.get("context_text") or ""
                             yield emit_status(f"   ✓ {web_res.get('summary_label')}\n", model_label_out)
                         except Exception:
@@ -866,14 +891,15 @@ def _live_orchestrated_sse_response(
                         )
 
                     need_json = bool(resolved_ag["expect_json"] or payload_expect_json)
+                    use_deep_think = eco_agent["key"] == "agent-reasoner" and "deepseek-r1" in used_model.lower()
                     chat_req: Dict[str, Any] = {
                         "model": used_model,
                         "stream": not need_json,
-                        "think": False,
+                        "think": use_deep_think,
                         "messages": ollama_msgs,
                         "options": {
                             "temperature": resolved_ag["temperature"],
-                            "num_predict": eff_max_tokens,
+                            "num_predict": max(eff_max_tokens, 2048) if use_deep_think else eff_max_tokens,
                         },
                     }
                     if need_json:
@@ -1506,11 +1532,12 @@ async def openai_chat_completions(
         used_model = (payload.nexus_model_override or resolved_ag["recommended_model"]).strip()
 
         # Recherche Web temps réel si l'agent est `agent-web-search`
+        effective_prompt_m2 = _resolve_effective_query(prompt, normalized_msgs)
         web_ctx = ""
         if eco_agent_direct["key"] == "agent-web-search":
             try:
                 mem_city = get_remembered_city(key_obj.tenant_id) or "Paris"
-                web_res = await fetch_live_web_context(prompt, default_city=mem_city)
+                web_res = await fetch_live_web_context(effective_prompt_m2, default_city=mem_city)
                 web_ctx = web_res.get("context_text") or ""
             except Exception:
                 pass
@@ -1527,7 +1554,7 @@ async def openai_chat_completions(
             except Exception:
                 pass
 
-        extract_and_update_memory(key_obj.tenant_id, prompt)
+        sync_memory_from_messages(key_obj.tenant_id, normalized_msgs)
         mem_block_m2, _ = format_memory_prompt_block(key_obj.tenant_id)
         client_sys_m2 = _extract_client_system_context(normalized_msgs)
         sys_p = resolved_ag["system_prompt"] + mem_block_m2 + client_sys_m2
@@ -1558,14 +1585,15 @@ async def openai_chat_completions(
                     boss = get_configured_orchestrator()
                     used_model = boss if (boss and boss in avail) else avail[0]
 
+                use_deep_think_m2 = eco_agent_direct["key"] == "agent-reasoner" and "deepseek-r1" in used_model.lower()
                 chat_req: Dict[str, Any] = {
                     "model": used_model,
                     "stream": False,
-                    "think": False,
+                    "think": use_deep_think_m2,
                     "messages": ollama_msgs,
                     "options": {
                         "temperature": resolved_ag["temperature"],
-                        "num_predict": eff_max_tokens,
+                        "num_predict": max(eff_max_tokens, 2048) if use_deep_think_m2 else eff_max_tokens,
                     },
                 }
                 if resolved_ag["expect_json"] or (payload.response_format and payload.response_format.get("type") == "json_object"):
@@ -1876,7 +1904,7 @@ async def openai_chat_completions(
     else:
         # Mode Assistant Nexus direct (multi-tours avec mémoire complète + streaming SSE compatible VS Code)
         if not is_meta_task:
-            extract_and_update_memory(key_obj.tenant_id, prompt)
+            sync_memory_from_messages(key_obj.tenant_id, normalized_msgs)
         mem_block_m3, _ = format_memory_prompt_block(key_obj.tenant_id) if not is_meta_task else ("", 0)
         client_sys_m3 = _extract_client_system_context(normalized_msgs) if not is_meta_task else ""
         sys_prompt = (

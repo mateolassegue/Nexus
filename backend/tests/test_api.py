@@ -894,8 +894,28 @@ def test_user_memory_persistence_and_web_search_helpers(tmp_path):
     _, count_after = format_memory_prompt_block("tenant-test-mem", base_dir=tmp_path)
     assert count_after == 0
 
-    # 2. Détection météo & extraction de ville (avec fallback mémoire)
+    # 2. Détection météo & extraction de ville (minuscules, fautes, suivis courts, fallback mémoire)
     assert is_weather_query("donne moi la météo d'aujourd'hui") is True
     assert is_weather_query("écris un script python") is False
     assert extract_city_from_query("donne moi la météo d'aujourd'hui", default_city="Lyon") == "Lyon"
     assert extract_city_from_query("quelle est la météo à Bordeaux ?", default_city="Paris") == "Bordeaux"
+    assert extract_city_from_query("quelle météo fait il a londre aujoud’hui", default_city="Paris") == "Londres"
+    assert extract_city_from_query("et pour londre ?", default_city="Paris") == "Londres"
+
+    # 3. Relance courte météo + pré-routage énigmes logiques -> agent-reasoner (DeepSeek-R1)
+    from app.routers.inbound_api import _resolve_effective_query
+    from app.services.boss_router import fast_pre_route
+    msgs_wx = [
+        {"role": "user", "content": "quelle météo fait il a londre aujoud’hui"},
+        {"role": "assistant", "content": "Voici la météo..."},
+        {"role": "user", "content": "et pour londre ?"},
+    ]
+    assert _resolve_effective_query("et pour londre ?", msgs_wx) == "météo et pour londre ?"
+    assert fast_pre_route("ok, j’ai combien de mmebre si je me suis fait emputer aucun membre ?") == (
+        "agent-reasoner",
+        "fast-path:logic-reasoning",
+    )
+    assert fast_pre_route("si je double le 2eme dans une course, je suis combien si le 3 eme abandonne ?") == (
+        "agent-reasoner",
+        "fast-path:logic-reasoning",
+    )
