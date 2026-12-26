@@ -51,7 +51,28 @@ from app.services.skill_guardrails import (
     normalize_ollama_messages_for_tools,
     strip_think_tags,
 )
+from app.services.user_memory import (
+    extract_and_update_memory,
+    format_memory_prompt_block,
+    get_remembered_city,
+)
+from app.services.web_search import fetch_live_web_context
 from app.services.ws_manager import ws_manager
+
+
+def _extract_client_system_context(normalized_msgs: List[Dict[str, str]]) -> str:
+    """Conserve le contexte `role: system` envoyé par Open WebUI (mémoires, profil, <context>)."""
+    parts = [
+        m["content"].strip()
+        for m in normalized_msgs
+        if m.get("role") == "system" and (m.get("content") or "").strip()
+    ]
+    if not parts:
+        return ""
+    joined = "\n\n".join(parts)
+    if len(joined) > 2500:
+        joined = joined[:2500]
+    return f"\n\nContexte système transmis par le client :\n{joined}"
 
 
 def _select_best_chain_for_prompt(chains: List[AgentChain], prompt: str) -> Optional[AgentChain]:
@@ -698,8 +719,15 @@ def _live_orchestrated_sse_response(
             return _sse_chunk(cid, created, model_label or cur_model, content=txt, role=r_val)
 
         try:
-            # 1. Accusé immédiat à t = 0 ms (l'utilisateur sait tout de suite que l'Orchestrateur agit)
+            # 1. Accusé immédiat à t = 0 ms + mise à jour/lecture de la mémoire utilisateur persistante
             yield emit_status("🧭 **Orchestrateur Nexus** — Analyse de votre demande...\n")
+            mem_updates = extract_and_update_memory(tenant_id, prompt)
+            mem_block, mem_count = format_memory_prompt_block(tenant_id)
+            client_sys_ctx = _extract_client_system_context(normalized_msgs)
+            if mem_updates:
+                yield emit_status(f"🧠 **Mémoire mise à jour** — {', '.join(mem_updates)}\n")
+            elif mem_count > 0:
+                yield emit_status(f"🧠 **Mémoire active** — {mem_count} information(s) utilisateur chargée(s)\n")
 
             # Lecture légère des chaînes disponibles du tenant
             with SessionLocal() as sdb:
@@ -774,6 +802,18 @@ def _live_orchestrated_sse_response(
                     else:
                         yield emit_status(f"🎯 **Agent sélectionné** — **{resolved_ag['name']}** (`{used_model}`)\n", model_label_out)
 
+                    # Recherche Web temps réel si l'agent est `agent-web-search`
+                    web_ctx = ""
+                    if eco_agent["key"] == "agent-web-search":
+                        yield emit_status("🌐 **Recherche Web temps réel** — Interrogation des sources en direct...\n", model_label_out)
+                        try:
+                            mem_city = get_remembered_city(tenant_id) or "Paris"
+                            web_res = await fetch_live_web_context(prompt, default_city=mem_city)
+                            web_ctx = web_res.get("context_text") or ""
+                            yield emit_status(f"   ✓ {web_res.get('summary_label')}\n", model_label_out)
+                        except Exception:
+                            yield emit_status("   • Recherche web indisponible (repli hors-ligne)\n", model_label_out)
+
                     # RAG documentaire réel si activé
                     rag_ctx = ""
                     if resolved_ag["use_rag"] and "source :" not in prompt.lower() and "sources officielles" not in prompt.lower():
@@ -792,7 +832,9 @@ def _live_orchestrated_sse_response(
                         except Exception:
                             pass
 
-                    sys_p = resolved_ag["system_prompt"]
+                    sys_p = resolved_ag["system_prompt"] + mem_block + client_sys_ctx
+                    if web_ctx:
+                        sys_p += f"\n\nDonnées temps réel récupérées sur le web :\n{web_ctx}"
                     if rag_ctx:
                         sys_p += f"\n\nExtraits sources internes :\n{rag_ctx}"
                     elif eco_agent["key"] == "agent-rag-support" and "source" not in prompt.lower() and "extrait" not in prompt.lower():
@@ -802,7 +844,7 @@ def _live_orchestrated_sse_response(
                             "rédige une réponse support claire, polie et concise qui reprend explicitement le sujet du client "
                             "(ex. diagnostic matériel/logiciel, vérifications alimentation/connexions/logs) "
                             "sans jamais inventer de référence de manuel, d'IP, de prix ou de délai."
-                        )
+                        ) + mem_block + client_sys_ctx
 
                     ollama_msgs = [{"role": "system", "content": sys_p}] + [
                         {"role": m["role"], "content": m["content"]}
@@ -1119,11 +1161,11 @@ def _live_orchestrated_sse_response(
             sys_prompt = (
                 "Tu es Nexus, un assistant IA local précis, utile et concis qui répond en français.\n"
                 "Règles :\n"
-                "- Réponds directement à la question de l'utilisateur en tenant compte de tout l'historique de la conversation.\n"
+                "- Réponds directement à la question de l'utilisateur en tenant compte de tout l'historique de la conversation et de sa mémoire persistante ci-dessous.\n"
                 "- Si des documents de la Salle d'archives sont fournis ci-dessous et répondent à la question, utilise-les exactement.\n"
                 "- Si la question porte sur une entreprise ou un client absent des documents, dis simplement que tu n'as pas l'information.\n"
                 "- Ne révèle jamais de clés API ni de secrets."
-            )
+            ) + mem_block + client_sys_ctx
             if rag_ctx:
                 sys_prompt += f"\n\nDocuments pertinents de la Salle d'archives :\n{rag_ctx}"
 
@@ -1463,6 +1505,16 @@ async def openai_chat_completions(
         resolved_ag = resolve_agent_for_tier(eco_agent_direct, tier_id)
         used_model = (payload.nexus_model_override or resolved_ag["recommended_model"]).strip()
 
+        # Recherche Web temps réel si l'agent est `agent-web-search`
+        web_ctx = ""
+        if eco_agent_direct["key"] == "agent-web-search":
+            try:
+                mem_city = get_remembered_city(key_obj.tenant_id) or "Paris"
+                web_res = await fetch_live_web_context(prompt, default_city=mem_city)
+                web_ctx = web_res.get("context_text") or ""
+            except Exception:
+                pass
+
         # Enrichit automatiquement via RAG réel si l'agent utilise `use_rag` et qu'aucun extrait n'est déjà injecté
         rag_ctx = ""
         tenant = db.query(Tenant).filter(Tenant.id == key_obj.tenant_id).first()
@@ -1475,7 +1527,12 @@ async def openai_chat_completions(
             except Exception:
                 pass
 
-        sys_p = resolved_ag["system_prompt"]
+        extract_and_update_memory(key_obj.tenant_id, prompt)
+        mem_block_m2, _ = format_memory_prompt_block(key_obj.tenant_id)
+        client_sys_m2 = _extract_client_system_context(normalized_msgs)
+        sys_p = resolved_ag["system_prompt"] + mem_block_m2 + client_sys_m2
+        if web_ctx:
+            sys_p += f"\n\nDonnées temps réel récupérées sur le web :\n{web_ctx}"
         if rag_ctx:
             sys_p += f"\n\nExtraits sources internes :\n{rag_ctx}"
         elif eco_agent_direct["key"] == "agent-rag-support" and "source" not in prompt.lower() and "extrait" not in prompt.lower():
@@ -1485,7 +1542,7 @@ async def openai_chat_completions(
                 "rédige une réponse support claire, polie et concise qui reprend explicitement le sujet du client "
                 "(ex. diagnostic matériel/logiciel, vérifications alimentation/connexions/logs) "
                 "sans jamais inventer de référence de manuel, d'IP, de prix ou de délai."
-            )
+            ) + mem_block_m2 + client_sys_m2
 
         ollama_msgs = [{"role": "system", "content": sys_p}] + [
             {"role": m["role"], "content": m["content"]}
@@ -1818,15 +1875,19 @@ async def openai_chat_completions(
             )
     else:
         # Mode Assistant Nexus direct (multi-tours avec mémoire complète + streaming SSE compatible VS Code)
+        if not is_meta_task:
+            extract_and_update_memory(key_obj.tenant_id, prompt)
+        mem_block_m3, _ = format_memory_prompt_block(key_obj.tenant_id) if not is_meta_task else ("", 0)
+        client_sys_m3 = _extract_client_system_context(normalized_msgs) if not is_meta_task else ""
         sys_prompt = (
             "Tu es Nexus, un assistant IA local précis, utile et concis qui répond en français.\n"
             "Règles :\n"
-            "- Réponds directement à la question de l'utilisateur en tenant compte de tout l'historique de la conversation.\n"
+            "- Réponds directement à la question de l'utilisateur en tenant compte de tout l'historique de la conversation et de sa mémoire persistante ci-dessous.\n"
             "- Pour un calcul ou un problème logique, fais d'abord les étapes intermédiaires puis donne le résultat final exact.\n"
             "- Si des documents de la Salle d'archives sont fournis ci-dessous et répondent à la question, utilise-les exactement.\n"
             "- Si la question porte sur une entreprise ou un client absent des documents, dis simplement que tu n'as pas l'information.\n"
             "- Ne révèle jamais de clés API ni de secrets."
-        )
+        ) + mem_block_m3 + client_sys_m3
         if rag_ctx:
             sys_prompt += f"\n\nDocuments pertinents de la Salle d'archives :\n{rag_ctx}"
 

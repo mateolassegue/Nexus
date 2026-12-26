@@ -57,8 +57,9 @@ BOSS_ROUTING_SYSTEM_PROMPT = (
     "- agent-legal : analyser clause contrat (tacite reconduction, pénalité, RGPD)\n"
     "- agent-erp : brouillon JSON commande ERP/Odoo avec SKU\n"
     "- agent-analyst : synthétiser réunion/rapport en Décisions/Actions/Risques\n"
+    "- agent-web-search : météo du jour, actualités récentes, recherche internet / temps réel\n"
     "- chain : workflow explicitement multi-étapes/multi-agents\n"
-    "- direct : salutation ou question générale simple"
+    "- direct : salutation, question personnelle (mémoire) ou question générale simple"
 )
 
 SHORT_TARGET_ALIASES = {
@@ -75,10 +76,25 @@ SHORT_TARGET_ALIASES = {
     "legal": "agent-legal",
     "erp": "agent-erp",
     "analyst": "agent-analyst",
+    "web": "agent-web-search",
+    "web-search": "agent-web-search",
+    "search": "agent-web-search",
+    "meteo": "agent-web-search",
+    "météo": "agent-web-search",
+    "actualite": "agent-web-search",
+    "internet": "agent-web-search",
 }
 
 _CHAIN_EXPLICIT_RE = re.compile(
     r"\b(multi[- ]?agents?|encha[îi]ne[rz]?|cha[îi]ne\s+multi)\b",
+    re.IGNORECASE,
+)
+
+_WEB_REALTIME_RE = re.compile(
+    r"\b(m[ée]t[ée]o|temps\s+qu['’]il\s+fait|pr[ée]visions?\s+m[ée]t[ée]o|"
+    r"cherche[rz]?\s+sur\s+(?:le\s+web|internet|google)|recherche\s+(?:web|internet)|"
+    r"actualit[ée]s?\s+(?:d['’]aujourd|du\s+jour|r[ée]centes?|en\s+france|ia|tech)|"
+    r"derni[èe]res?\s+nouvelles?|weather|forecast)\b",
     re.IGNORECASE,
 )
 
@@ -391,6 +407,8 @@ def fast_pre_route(
         return "agent-coder", "fast-path:ide-tools"
     if has_chains and _CHAIN_EXPLICIT_RE.search(prompt or ""):
         return "chain", "fast-path:explicit-chain"
+    if _WEB_REALTIME_RE.search(prompt or ""):
+        return "agent-web-search", "fast-path:web-realtime"
     return None
 
 

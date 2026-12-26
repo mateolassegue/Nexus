@@ -676,7 +676,8 @@ def test_ecosystem_10_tiers_and_10_agents(client):
     assert eco_t1.status_code == 200, eco_t1.text
     d1 = eco_t1.json()
     assert len(d1["hardware_tiers"]) == 10
-    assert d1["agents_count"] == 10
+    assert d1["agents_count"] >= 11
+    assert any(a["key"] == "agent-web-search" for a in d1["agents"])
     coder_t1 = next(a for a in d1["agents"] if a["key"] == "agent-coder")
     assert coder_t1["recommended_model"] == "qwen2.5-coder:1.5b"
 
@@ -791,6 +792,10 @@ def test_concurrent_vram_coordinator_and_fast_boss_routing():
         "chain",
         "fast-path:explicit-chain",
     )
+    assert fast_pre_route("donne moi la météo d'aujourd'hui à Lyon", has_tools=False, has_chains=True) == (
+        "agent-web-search",
+        "fast-path:web-realtime",
+    )
     assert fast_pre_route("Écris une fonction Python", has_tools=False, has_chains=True) is None
 
     # 2. Capacité de parallélisme adaptée au matériel (T1..T10)
@@ -861,3 +866,36 @@ def test_concurrent_vram_coordinator_and_fast_boss_routing():
         assert snap["active_shared"] == 0 and snap["active_exclusive"] == 0
 
     asyncio.run(_run_sim())
+
+
+def test_user_memory_persistence_and_web_search_helpers(tmp_path):
+    from app.services.user_memory import (
+        extract_and_update_memory,
+        format_memory_prompt_block,
+        get_remembered_city,
+    )
+    from app.services.web_search import extract_city_from_query, is_weather_query
+
+    # 1. Mémoire persistante multi-conversations (nom, ville, note, réinitialisation)
+    u1 = extract_and_update_memory("tenant-test-mem", "Bonjour, je m'appelle Matéo et j'habite à Lyon.", base_dir=tmp_path)
+    assert any("Matéo" in x for x in u1)
+    assert any("Lyon" in x for x in u1)
+    assert get_remembered_city("tenant-test-mem", base_dir=tmp_path) == "Lyon"
+
+    u2 = extract_and_update_memory("tenant-test-mem", "Retiens que mon projet principal est Nexus.", base_dir=tmp_path)
+    assert any("Nexus" in x for x in u2)
+
+    block, count = format_memory_prompt_block("tenant-test-mem", base_dir=tmp_path)
+    assert count == 3
+    assert "Matéo" in block and "Lyon" in block and "Nexus" in block
+
+    u3 = extract_and_update_memory("tenant-test-mem", "Efface ma mémoire", base_dir=tmp_path)
+    assert "mémoire réinitialisée" in u3
+    _, count_after = format_memory_prompt_block("tenant-test-mem", base_dir=tmp_path)
+    assert count_after == 0
+
+    # 2. Détection météo & extraction de ville (avec fallback mémoire)
+    assert is_weather_query("donne moi la météo d'aujourd'hui") is True
+    assert is_weather_query("écris un script python") is False
+    assert extract_city_from_query("donne moi la météo d'aujourd'hui", default_city="Lyon") == "Lyon"
+    assert extract_city_from_query("quelle est la météo à Bordeaux ?", default_city="Paris") == "Bordeaux"

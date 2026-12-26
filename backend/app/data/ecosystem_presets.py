@@ -213,6 +213,7 @@ AVAILABLE_SKILLS: Dict[str, str] = {
     "erp_draft": "Préparation de brouillons ERP / Odoo (validation humaine)",
     "legal_review": "Analyse de clauses contractuelles & conformité RGPD",
     "synthesis": "Synthèse exécutive, comptes-rendus et plans d'action",
+    "web_search": "Recherche web & météo en temps réel (Open-Meteo, News RSS, Wikipedia)",
 }
 
 # ---------------------------------------------------------------------------
@@ -527,6 +528,38 @@ ECOSYSTEM_AGENTS: List[Dict[str, Any]] = [
         },
         "benchmark_prompt": "Synthétise en Décisions / Actions / Risques : « Réunion 22/12 : Paul migre le serveur vendredi, Marie valide le budget 15k€ lundi, risque de retard fournisseur PCB de 10 jours. »",
         "expected_keywords": ["Paul", "Marie"],
+        "expect_json": False,
+    },
+    {
+        "key": "agent-web-search",
+        "name": "Veille & Recherche Web",
+        "pole": "Direction & Veille",
+        "node_type": "agent",
+        "role": "Recherche internet temps réel, météo du jour, actualités et faits récents",
+        "skills": ["web_search", "synthesis"],
+        "use_rag": False,
+        "temperature": 0.2,
+        "system_prompt": (
+            "Tu es l'agent Veille & Recherche Web en temps réel de Nexus. "
+            "Appuie-toi EXCLUSIVEMENT sur les données web/météo temps réel fournies ci-dessous pour répondre "
+            "en français de façon claire, précise, structurée et à jour en citant les sources/dates. "
+            "Ne dis JAMAIS que tu n'as pas accès à internet si des données temps réel sont fournies. "
+            "Si la ville n'était pas précisée par l'utilisateur et qu'une ville par défaut a été utilisée, précise-la poliment."
+        ),
+        "models_by_tier": {
+            "T1": "lfm3:1.7b",
+            "T2": "qwen3.5:4b",
+            "T3": "qwen3.5:4b",
+            "T4": "qwen3.5:9b-q4_K_M",
+            "T5": "qwen3.5:9b-q4_K_M",
+            "T6": "qwen3.5:9b-q4_K_M",
+            "T7": "qwen3.5:9b-q4_K_M",
+            "T8": "qwen3.5:9b-q4_K_M",
+            "T9": "mistral-small:24b",
+            "T10": "qwen3:30b-a3b",
+        },
+        "benchmark_prompt": "Donne-moi la météo d'aujourd'hui à Paris.",
+        "expected_keywords": ["Paris", "°C"],
         "expect_json": False,
     },
 ]
