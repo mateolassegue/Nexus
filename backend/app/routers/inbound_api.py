@@ -317,6 +317,13 @@ def openai_list_models(
         .order_by(AgentChain.name.asc())
         .all()
     )
+    res_eval = evaluate_resources(db, read_nvidia_gpus(), read_system_ram(), [], [])
+    hw_tier = res_eval["hardware_tier"]
+    tier_id = hw_tier["id"]
+    boss_id = get_configured_orchestrator() or hw_tier.get("boss_model") or "qwen3.5:4b"
+    coder_ag = get_ecosystem_agent("agent-coder")
+    coder_id = resolve_agent_for_tier(coder_ag, tier_id)["recommended_model"] if coder_ag else "qwen2.5-coder:7b"
+
     now = int(time.time())
     items = [
         {
@@ -324,26 +331,29 @@ def openai_list_models(
             "object": "model",
             "created": now,
             "owned_by": "nexus",
-            "name": "Nexus Assistant (Auto + RAG)",
+            "name": f"Nexus Assistant (Auto {tier_id} + RAG)",
             "status": "operational",
         },
         {
-            "id": "qwen3.5:4b",
+            "id": boss_id,
             "object": "model",
             "created": now,
             "owned_by": "ollama",
-            "name": "qwen3.5:4b",
-            "status": "operational",
-        },
-        {
-            "id": "qwen2.5-coder:3b",
-            "object": "model",
-            "created": now,
-            "owned_by": "ollama",
-            "name": "qwen2.5-coder:3b",
+            "name": f"{boss_id} (Boss {tier_id})",
             "status": "operational",
         },
     ]
+    if coder_id != boss_id:
+        items.append(
+            {
+                "id": coder_id,
+                "object": "model",
+                "created": now,
+                "owned_by": "ollama",
+                "name": f"{coder_id} (Coder {tier_id})",
+                "status": "operational",
+            }
+        )
     for ch in chains:
         items.append(
             {

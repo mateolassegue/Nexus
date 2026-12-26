@@ -24,6 +24,7 @@ from app.models import AgentChain, Connector, TelemetryEvent, User
 from app.security import get_current_user, log_audit
 from app.services.resource_manager import (
     build_onboarding_plan,
+    check_disk_quota_for_model,
     estimate_model_size_gb,
     evaluate_elastic_boss_action,
     evaluate_resources,
@@ -154,24 +155,28 @@ async def cluster_status(
 
     running_map = {m.get("name"): m for m in running_raw if m.get("name")}
 
-    # Calcul unifié GPU + CPU/RAM
+    # Calcul mémoire : sur GPU dédié NVIDIA, la barre principale reflète la VRAM GPU réelle
+    # (sinon RAM système / mémoire unifiée Apple Silicon).
     gpu_total_gb = round(sum(g["vram_total_gb"] for g in gpus), 2) if gpus else 0.0
     gpu_used_gb = round(sum(g["vram_used_gb"] for g in gpus), 2) if gpus else 0.0
-    vram_total_gb = round(gpu_total_gb + ram["total_gb"], 2)
-    vram_used_gb = round(gpu_used_gb + ram["used_gb"], 2)
 
     if gpus:
+        vram_total_gb = gpu_total_gb
+        vram_used_gb = gpu_used_gb
         avg_util = int(sum(g["utilization_pct"] for g in gpus) / len(gpus))
         avg_temp = int(sum(g["temperature_c"] for g in gpus) / len(gpus))
         total_power = round(sum(g["power_w"] or 0.0 for g in gpus), 1)
         limit_power = round(sum(g["power_limit_w"] or 0.0 for g in gpus), 1) or None
-        cluster_label = f"{vram_total_gb:.0f} Go unifiés (GPU + CPU)"
+        gpu_title = gpus[0]["name"] if len(gpus) == 1 else f"{len(gpus)}× {gpus[0]['name']}"
+        cluster_label = f"{gpu_title} ({gpu_total_gb:.1f} Go VRAM + {ram['total_gb']:.0f} Go RAM)"
     else:
+        vram_total_gb = ram["total_gb"]
+        vram_used_gb = ram["used_gb"]
         avg_util = 0
         avg_temp = 0
         total_power = None
         limit_power = None
-        cluster_label = f"{vram_total_gb:.0f} Go unifiés"
+        cluster_label = f"{vram_total_gb:.0f} Go RAM"
 
     # Stats de débit & tâches depuis TelemetryEvent / AgentChain du tenant
     t_query = db.query(TelemetryEvent)
@@ -356,6 +361,8 @@ async def cluster_status(
         running_raw,
         tenant_id=user.tenant_id if user.role != "admin_plateforme" else None,
     )
+    hw_tier = resources_eval["hardware_tier"]
+    hw_profile = f"{hw_tier['id']} · {hw_tier['name']}"
     recommended_max_models = resources_eval["memory_env"]["recommended_max_models"]
 
     return {
@@ -609,6 +616,9 @@ async def activate_orchestrator(
                     n.startswith(f"{model_name}:") for n in installed_names
                 )
                 if not already_installed:
+                    quota = check_disk_quota_for_model(db, model_name, installed_raw, running_raw)
+                    if not quota["allowed"]:
+                        raise HTTPException(status_code=507, detail=quota["reason"])
                     r_pull = await client.post(
                         f"{ollama_base}/api/pull",
                         json={"name": model_name, "stream": False},
@@ -876,13 +886,18 @@ async def unload_idle_models(
     }
 
 
-@router.post("/models/pull", summary="Installer un modèle manquant dans Ollama")
+@router.post("/models/pull", summary="Installer un modèle manquant dans Ollama (avec contrôle du quota disque)")
 async def pull_ollama_model(
     payload: ModelActionRequest,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     ollama_base = _ollama_root_url()
+    installed_raw, running_raw = await _fetch_ollama_inventory()
+    quota = check_disk_quota_for_model(db, payload.model, installed_raw, running_raw)
+    if not quota["allowed"]:
+        raise HTTPException(status_code=507, detail=quota["reason"])
+
     try:
         async with httpx.AsyncClient(timeout=300.0, trust_env=False) as client:
             resp = await client.post(
@@ -898,3 +913,40 @@ async def pull_ollama_model(
 
     log_audit(db, user.email, "MODEL_INSTALLED", "cluster", payload.model, user.tenant_id, detail=f"Installation {payload.model}")
     return {"ok": True, "model": payload.model, "message": f"Modèle {payload.model} installé dans Ollama."}
+
+
+@router.delete("/models/{model_name:path}", summary="Supprimer un modèle Ollama du disque pour libérer de l'espace")
+async def delete_ollama_model(
+    model_name: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    clean = model_name.strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="Nom de modèle invalide.")
+    configured = get_configured_orchestrator()
+    if configured and clean == configured:
+        raise HTTPException(
+            status_code=400,
+            detail="Impossible de supprimer l'Orchestrateur actif : changez ou désactivez d'abord le Boss.",
+        )
+    ollama_base = _ollama_root_url()
+    try:
+        async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+            resp = await client.request(
+                "DELETE",
+                f"{ollama_base}/api/delete",
+                json={"name": clean},
+            )
+        if resp.status_code not in (200, 204):
+            raise HTTPException(
+                status_code=502,
+                detail=f"Ollama HTTP {resp.status_code} lors de la suppression de {clean}.",
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Suppression impossible : {type(exc).__name__}")
+
+    log_audit(db, user.email, "MODEL_DELETED_DISK", "cluster", clean, user.tenant_id, detail=f"Suppression disque {clean}")
+    return {"ok": True, "model": clean, "message": f"Modèle {clean} supprimé du disque."}

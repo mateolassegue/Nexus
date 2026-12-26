@@ -253,3 +253,79 @@ def format_catalog_menu() -> str:
         lines.append(f"- **{pole}** : {names}")
     lines.append("\nDis-moi simplement laquelle tu veux (ex. *« Crée une chaîne Support Client RAG »* ou *« Crée une chaîne Factures »*).")
     return "\n".join(lines)
+
+
+# Mapping chaque template d'entreprise vers l'agent écosystème calibré T1..T10 correspondant
+_TEMPLATE_AGENT_MAP: Dict[str, List[str]] = {
+    "dev-code": ["agent-coder", "agent-auditor"],
+    "dev-security-audit": ["agent-auditor", "agent-analyst"],
+    "dev-devops": ["agent-devops"],
+    "support-rag": ["agent-rag-support"],
+    "support-triage": ["agent-rag-support", "agent-sales"],
+    "sales-emails": ["agent-sales"],
+    "sales-rfp": ["agent-analyst", "agent-sales"],
+    "marketing-content": ["agent-sales"],
+    "finance-invoices": ["agent-finance-json"],
+    "legal-contracts": ["agent-legal", "agent-analyst"],
+    "admin-meetings": ["agent-analyst"],
+    "hr-recruitment": ["agent-analyst"],
+    "indus-rag-datasheets": ["agent-rag-support"],
+    "indus-erp-odoo": ["agent-erp"],
+    "moe-team": ["agent-analyst", "agent-coder", "agent-verifier"],
+    "parallel-dual": ["agent-coder", "agent-analyst", "agent-analyst"],
+}
+
+
+def resolve_template_for_tier(tpl: Dict[str, Any], tier_id: str) -> Dict[str, Any]:
+    """Résout un template d'entreprise avec les modèles, skills et embeddings optimaux du palier T1..T10."""
+    from app.data.ecosystem_presets import HARDWARE_TIERS, get_ecosystem_agent, resolve_agent_for_tier
+
+    t_up = (tier_id or "T4").strip().upper()
+    tier_cfg = next((t for t in HARDWARE_TIERS if t["id"] == t_up), HARDWARE_TIERS[3])
+    embedding_model = tier_cfg.get("embedding_model") or "nomic-embed-text:latest"
+    mapped_keys = _TEMPLATE_AGENT_MAP.get(tpl["key"], [])
+
+    resolved_agents: List[Dict[str, Any]] = []
+    for idx, (a_label, a_type, a_role, a_prompt, a_temp) in enumerate(tpl["agents"]):
+        eco_key = mapped_keys[idx] if idx < len(mapped_keys) else (mapped_keys[0] if mapped_keys else None)
+        eco_raw = get_ecosystem_agent(eco_key) if eco_key else None
+        if eco_raw:
+            eco_res = resolve_agent_for_tier(eco_raw, t_up)
+            # Pour l'équipe MoE partagée (1 seul modèle chaud), on force le même modèle sur les 3 agents
+            if tpl["key"] == "moe-team":
+                model_name = tier_cfg.get("boss_model") or eco_res["recommended_model"]
+            else:
+                model_name = eco_res["recommended_model"]
+            skills = list(eco_res["skills"])
+            # Préfère le prompt calibré écosystème si la chaîne n'a qu'un seul agent spécialisé
+            sys_prompt = eco_res["system_prompt"] if len(tpl["agents"]) == 1 else a_prompt
+        else:
+            model_name = tier_cfg.get("boss_model") or tpl["preferred_model"]
+            skills = []
+            sys_prompt = a_prompt
+
+        resolved_agents.append({
+            "label": a_label,
+            "node_type": a_type,
+            "role": a_role,
+            "system_prompt": sys_prompt,
+            "temperature": a_temp,
+            "model": model_name,
+            "skills": skills,
+        })
+
+    primary_model = resolved_agents[0]["model"] if resolved_agents else (tier_cfg.get("boss_model") or tpl["preferred_model"])
+    unique_models = list(dict.fromkeys(
+        [a["model"] for a in resolved_agents]
+        + ([embedding_model] if tpl.get("use_rag") else [])
+    ))
+
+    return {
+        **tpl,
+        "tier_id": t_up,
+        "tier_name": tier_cfg["name"],
+        "preferred_model": primary_model,
+        "embedding_model": embedding_model,
+        "resolved_agents": resolved_agents,
+        "unique_models": unique_models,
+    }

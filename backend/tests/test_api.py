@@ -694,3 +694,59 @@ def test_ecosystem_10_tiers_and_10_agents(client):
     assert dd["model"] == "qwen3.5:9b-q4_K_M"
     assert "json_strict" in dd["skills"]
     assert client.delete(f"/api/chains/{dd['id']}").status_code == 204
+
+
+def test_tier_adapted_templates_disk_quota_and_launcher_vram(client):
+    import importlib.util
+    from pathlib import Path
+    from app.data.enterprise_library import ENTERPRISE_CHAIN_TEMPLATES, resolve_template_for_tier
+
+    # 1. Les templates d'entreprise doivent s'adapter au palier T1..T10 (plus figés sur 3b/4b)
+    dev_tpl = next(t for t in ENTERPRISE_CHAIN_TEMPLATES if t["key"] == "dev-code")
+    res_t1 = resolve_template_for_tier(dev_tpl, "T1")
+    res_t6 = resolve_template_for_tier(dev_tpl, "T6")
+    assert res_t1["preferred_model"] == "qwen2.5-coder:1.5b"
+    assert res_t6["preferred_model"] == "qwen2.5-coder:14b"
+    assert res_t6["resolved_agents"][1]["model"] == "deepseek-r1:14b"
+    assert "code_gen" in res_t6["resolved_agents"][0]["skills"]
+    assert res_t6["embedding_model"] == "bge-m3"
+
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+
+    # 2. L'endpoint /api/catalog/enterprise-templates?tier=T6 renvoie des modèles T6 adaptés
+    tpls_t6 = client.get("/api/catalog/enterprise-templates?tier=T6")
+    assert tpls_t6.status_code == 200, tpls_t6.text
+    dev_api = next(t for t in tpls_t6.json() if t["key"] == "dev-code")
+    assert dev_api["preferred_model"] == "qwen2.5-coder:14b"
+    assert dev_api["tier_id"] == "T6"
+
+    # 3. Contrôle strict du quota disque (HTTP 507 si modèle > quota manuel)
+    client.put(
+        "/api/cluster/resources",
+        json={"storage_mode": "manual", "storage_manual_limit_gb": 2.0},
+    )
+    pull_denied = client.post("/api/cluster/models/pull", json={"model": "mistral-small:24b"})
+    assert pull_denied.status_code == 507, pull_denied.text
+    client.put("/api/cluster/resources", json={"storage_mode": "auto"})
+
+    # 4. Le bilan stockage inclut bien l'empreinte runtime de Nexus (`app_runtime_mb`)
+    res_data = client.get("/api/cluster/resources").json()
+    assert "app_runtime_mb" in res_data["storage_env"]["breakdown"]
+
+    # 5. Le lanceur nexus.py ne doit pas additionner VRAM + RAM pour calculer max_models sur L4 (22.5 Go VRAM)
+    nexus_py = Path(__file__).resolve().parents[2] / "nexus.py"
+    spec = importlib.util.spec_from_file_location("nexus_launcher_tier", str(nexus_py))
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    l4_tier = mod.detect_tier_summary(53.0, 51.2, "NVIDIA L4", 22.5, 22.0)
+    assert l4_tier["id"] == "T6"
+    assert l4_tier["boss"] == "qwen3.5:9b-q4_K_M"
+    assert l4_tier["embed"] == "bge-m3"
+    assert l4_tier["max_models"] == 2
+
+    try:
+        os.unlink(_tmp_policy.name)
+    except OSError:
+        pass

@@ -24,22 +24,38 @@ _WORKSPACE_PROPOSALS: dict[str, dict] = {}
 _WORKSPACE_HISTORY: dict[str, list[dict]] = {}
 
 
+def _ollama_root() -> str:
+    from app.config import get_settings
+    raw = (get_settings().embedding_endpoint or "http://127.0.0.1:11434/v1").strip().rstrip("/")
+    if raw.endswith("/v1"):
+        raw = raw[:-3]
+    return raw
+
+
 async def _bg_unload_unused_models() -> None:
-    """Décharge d'Ollama tous les modèles hors Orchestrateur (lfm3) quand toutes les chaînes sont supprimées."""
+    """Décharge d'Ollama tous les modèles hors Orchestrateur configuré quand toutes les chaînes sont supprimées."""
+    from app.services.resource_manager import get_configured_orchestrator
+    ollama_base = _ollama_root()
+    active_boss = (get_configured_orchestrator() or "").strip().lower()
     async with httpx.AsyncClient(timeout=15.0, verify=False, trust_env=False) as client:
         try:
-            r = await client.get("http://127.0.0.1:11434/api/ps")
+            r = await client.get(f"{ollama_base}/api/ps", timeout=3.0)
             if r.status_code != 200:
                 return
             for m in r.json().get("models", []):
                 name = m.get("name", "")
-                if not name or "lfm3" in name.lower():
+                low = name.lower()
+                if not name:
+                    continue
+                if active_boss and (low == active_boss or low.startswith(f"{active_boss}:") or active_boss.startswith(f"{low}:")):
+                    continue
+                if not active_boss and "lfm3" in low:
                     continue
                 try:
-                    if "embed" in name.lower():
-                        await client.post("http://127.0.0.1:11434/api/embed", json={"model": name, "input": "x", "keep_alive": 0})
+                    if "embed" in low:
+                        await client.post(f"{ollama_base}/api/embed", json={"model": name, "input": "x", "keep_alive": 0})
                     else:
-                        await client.post("http://127.0.0.1:11434/api/generate", json={"model": name, "prompt": "", "keep_alive": 0})
+                        await client.post(f"{ollama_base}/api/generate", json={"model": name, "prompt": "", "keep_alive": 0})
                 except Exception:
                     pass
         except Exception:
@@ -47,7 +63,11 @@ async def _bg_unload_unused_models() -> None:
 
 
 async def _bg_activate_chain_models(nodes: list) -> None:
-    """Charge uniquement le modèle du 1er agent de la chaîne dans Ollama (économie RAM)."""
+    """Vérifie/installe (si quota disque OK) puis préchauffe uniquement le 1er agent de la chaîne (économie VRAM)."""
+    from app.database import SessionLocal
+    from app.services.resource_manager import check_disk_quota_for_model
+
+    ollama_base = _ollama_root()
     first_model = None
     for n in nodes or []:
         d = n.get("data", {}) if isinstance(n, dict) else {}
@@ -58,11 +78,29 @@ async def _bg_activate_chain_models(nodes: list) -> None:
                 break
     if not first_model:
         return
-    async with httpx.AsyncClient(timeout=30.0, verify=False, trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=300.0, verify=False, trust_env=False) as client:
         try:
+            r_tags = await client.get(f"{ollama_base}/api/tags", timeout=3.0)
+            if r_tags.status_code != 200:
+                return
+            installed_raw = r_tags.json().get("models", [])
+            installed_names = {m.get("name") for m in installed_raw if m.get("name")}
+            is_installed = first_model in installed_names or any(n.startswith(f"{first_model}:") for n in installed_names)
+            if not is_installed:
+                db = SessionLocal()
+                try:
+                    quota = check_disk_quota_for_model(db, first_model, installed_raw)
+                finally:
+                    db.close()
+                if not quota.get("allowed"):
+                    return
+                r_pull = await client.post(f"{ollama_base}/api/pull", json={"name": first_model, "stream": False})
+                if r_pull.status_code != 200:
+                    return
             await client.post(
-                "http://127.0.0.1:11434/api/generate",
-                json={"model": first_model, "prompt": "", "keep_alive": "15m"},
+                f"{ollama_base}/api/generate",
+                json={"model": first_model, "prompt": "", "keep_alive": "10m"},
+                timeout=60.0,
             )
         except Exception:
             pass

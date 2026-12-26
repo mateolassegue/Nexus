@@ -332,6 +332,79 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
+def _detect_ollama_models_dir_bytes() -> int:
+    """Scanne la taille réelle des poids Ollama sur disque (utile même quand Ollama est hors ligne)."""
+    candidates: List[Path] = []
+    env_dir = os.environ.get("OLLAMA_MODELS", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([
+        Path.home() / ".ollama" / "models",
+        Path("/usr/share/ollama/.ollama/models"),
+        Path("/root/.ollama/models"),
+    ])
+    seen: set[str] = set()
+    for p in candidates:
+        try:
+            key = str(p.resolve())
+        except OSError:
+            continue
+        if key in seen or not p.exists() or not p.is_dir():
+            continue
+        seen.add(key)
+        sz = _dir_size_bytes(p)
+        if sz > 0:
+            return sz
+    return 0
+
+
+def _detect_nexus_app_bytes() -> int:
+    """Mesure l'empreinte réelle du runtime Nexus (.venv, frontend/dist, node_modules, backend)."""
+    repo_root = Path(__file__).resolve().parents[3]
+    total = 0
+    for rel in (".venv", "frontend/dist", "frontend/node_modules"):
+        total += _dir_size_bytes(repo_root / rel)
+    return total
+
+
+def check_disk_quota_for_model(
+    db: Session,
+    model_name: str,
+    installed_raw: Optional[List[Dict[str, Any]]] = None,
+    running_raw: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Vérifie si un modèle à télécharger respecte le quota disque configuré (Env 2)."""
+    installed = installed_raw or []
+    installed_names = {m.get("name") for m in installed if m.get("name")}
+    if model_name in installed_names or any(n.startswith(f"{model_name}:") for n in installed_names):
+        return {"allowed": True, "already_installed": True, "required_gb": 0.0, "remaining_gb": 0.0}
+
+    gpus = read_nvidia_gpus()
+    ram = read_system_ram()
+    res = evaluate_resources(db, gpus, ram, installed, running_raw or [])
+    st = res["storage_env"]
+    req_gb = estimate_model_size_gb(model_name, installed)
+    rem_gb = float(st["remaining_gb"])
+    allowed = req_gb <= rem_gb
+    return {
+        "allowed": allowed,
+        "already_installed": False,
+        "required_gb": req_gb,
+        "remaining_gb": rem_gb,
+        "effective_budget_gb": float(st["effective_budget_gb"]),
+        "disk_free_gb": float(st["disk_free_gb"]),
+        "reason": (
+            None
+            if allowed
+            else (
+                f"Quota stockage insuffisant pour {model_name} (~{req_gb:.1f} Go requis, "
+                f"{rem_gb:.1f} Go restants dans le budget de {st['effective_budget_gb']:.1f} Go). "
+                "Supprimez un modèle inutilisé ou augmentez le quota dans Paramètres → Place & Stockage."
+            )
+        ),
+    }
+
+
 def detect_lan_ip() -> str:
     """Détecte l'adresse IP LAN principale de l'appareil sans trafic réseau."""
     env_ip = os.environ.get("NEXUS_LAN_IP", "").strip()
@@ -468,7 +541,7 @@ def evaluate_resources(
     except Exception:
         pass
 
-    # Mesure précise des sous-espaces Nexus
+    # Mesure précise des sous-espaces Nexus (modèles, mémoire IA, presets/DB et empreinte runtime)
     rag_bytes = _dir_size_bytes(Path("./data/rag_index"))
     vault_bytes = _dir_size_bytes(Path("./data/vaults")) + _dir_size_bytes(Path("../data/vaults"))
     nas_path = Path(settings.nas_root_path)
@@ -480,11 +553,15 @@ def evaluate_resources(
     presets_chains_bytes = db_bytes + presets_lib_bytes
 
     models_disk_bytes = sum(int(m.get("size") or 0) for m in installed_raw)
+    if models_disk_bytes == 0:
+        models_disk_bytes = _detect_ollama_models_dir_bytes()
+    app_runtime_bytes = _detect_nexus_app_bytes()
 
     ai_memory_gb = round(ai_memory_bytes / (1024 ** 3), 4)
     presets_chains_gb = round(presets_chains_bytes / (1024 ** 3), 4)
+    app_runtime_gb = round(app_runtime_bytes / (1024 ** 3), 3)
     models_disk_gb = round(models_disk_bytes / (1024 ** 3), 2)
-    nexus_disk_total_gb = round((ai_memory_bytes + presets_chains_bytes + models_disk_bytes) / (1024 ** 3), 3)
+    nexus_disk_total_gb = round((ai_memory_bytes + presets_chains_bytes + models_disk_bytes + app_runtime_bytes) / (1024 ** 3), 3)
     other_disk_used_gb = round(max(0.0, disk_used_gb - nexus_disk_total_gb), 2)
 
     default_disk_reserve = round(min(20.0, max(4.0, disk_total_gb * 0.10)), 1)
@@ -566,6 +643,13 @@ def evaluate_resources(
         is_unified_memory=is_apple_unified,
     )
 
+    # Sur GPU dédié NVIDIA/AMD, on cale le nombre de modèles chauds sur la VRAM GPU (palier)
+    # pour éviter de charger 5 modèles simultanés et déclencher du swap CPU/RAM lent.
+    if gpu_total_gb > 0 and not is_apple_unified:
+        rec_max_models = int(hw_tier.get("recommended_max_models") or rec_max_models)
+        if mem_mode == "manual" and mem_manual is not None and float(mem_manual) < 12.0:
+            rec_max_models = 1
+
     return {
         "scanned_at": datetime.now(timezone.utc).isoformat(),
         "policy": policy,
@@ -609,8 +693,10 @@ def evaluate_resources(
                 "models_disk_gb": models_disk_gb,
                 "ai_memory_gb": ai_memory_gb,
                 "presets_and_chains_gb": presets_chains_gb,
+                "app_runtime_gb": app_runtime_gb,
                 "ai_memory_mb": round(ai_memory_bytes / (1024 ** 2), 2),
                 "presets_and_chains_mb": round(presets_chains_bytes / (1024 ** 2), 2),
+                "app_runtime_mb": round(app_runtime_bytes / (1024 ** 2), 1),
             },
             "counts": {
                 "models_installed": len(installed_raw),

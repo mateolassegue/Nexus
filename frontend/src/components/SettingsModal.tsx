@@ -26,6 +26,11 @@ interface RagStatusInfo {
   embedding_model?: string;
   indexed_documents?: number;
   qdrant_status?: string;
+  local_index?: {
+    files_count?: number;
+    chunks_count?: number;
+    model?: string;
+  } | null;
 }
 
 interface InboundApiKeyOut {
@@ -510,18 +515,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const msg = txt.toLowerCase().includes('chaîne') || txt.toLowerCase().includes('chaine')
         ? txt
         : `Crée une chaîne ${txt}`;
-      const res = await apiFetch<{ assistant_reply?: string }>('/api/chains/workspace/chef/propose', {
-        method: 'POST',
-        body: JSON.stringify({ message: msg, use_llm: true }),
-      });
-      setAgentPrompt('');
-      setAgentMsg(res.assistant_reply || 'Agent(s) créé(s) avec succès.');
+      const res = await apiFetch<{ id?: string; status?: string; assistant_reply?: string }>(
+        '/api/chains/workspace/chef/propose',
+        {
+          method: 'POST',
+          body: JSON.stringify({ message: msg, use_llm: false }),
+        },
+      );
+      if (res.id && res.status === 'pending') {
+        await apiFetch(`/api/chains/workspace/chef/${res.id}/apply`, { method: 'POST' });
+        setAgentPrompt('');
+        setAgentMsg('Chaîne et agents calibrés pour votre machine créés avec succès.');
+      } else {
+        setAgentPrompt('');
+        setAgentMsg(res.assistant_reply || 'Précisez le métier souhaité (ex. code, support RAG, factures, ERP).');
+      }
       await fetchApiAndStorage();
       onClusterRefresh();
     } catch (err) {
       setAgentMsg(err instanceof Error ? err.message : "Erreur lors de la création de l'agent.");
     } finally {
       setAgentBusy(false);
+    }
+  };
+
+  const handleDeleteDiskModel = async (modelName: string) => {
+    setStorageBusy(`del:${modelName}`);
+    setStorageMsg(null);
+    try {
+      const res = await apiFetch<{ message?: string }>(
+        `/api/cluster/models/${encodeURIComponent(modelName)}`,
+        { method: 'DELETE' },
+      );
+      setStorageMsg(res.message || `Modèle ${modelName} supprimé du disque.`);
+      await fetchApiAndStorage();
+      onClusterRefresh();
+    } catch (err) {
+      setStorageMsg(err instanceof Error ? err.message : `Impossible de supprimer ${modelName}.`);
+    } finally {
+      setStorageBusy(null);
     }
   };
 
@@ -1639,7 +1671,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         />
                       </div>
 
-                      <div className="grid gap-2 sm:grid-cols-3 text-[11px]">
+                      <div className="grid gap-2 sm:grid-cols-4 text-[11px]">
                         <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
                           <div className="text-[10px] text-on-surface-variant">Modèles IA stockés</div>
                           <div className="mt-0.5 font-mono font-semibold">
@@ -1656,12 +1688,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             {st ? `${fmtFr(st.breakdown.ai_memory_mb)} Mo` : '—'}
                           </div>
                           <div className="text-[10px] text-on-surface-variant">
-                            {ragStatus?.indexed_documents ?? 0} doc(s) · {(st?.counts.vault_files ?? 0) + (st?.counts.nas_files ?? 0)} fichier(s)
+                            {ragStatus?.local_index?.files_count ?? ragStatus?.indexed_documents ?? 0} doc(s) · {(st?.counts.vault_files ?? 0) + (st?.counts.nas_files ?? 0)} fichier(s)
                           </div>
                         </div>
 
                         <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
-                          <div className="text-[10px] text-on-surface-variant">Presets &amp; Chaînes d&apos;agents</div>
+                          <div className="text-[10px] text-on-surface-variant">Presets &amp; Chaînes</div>
                           <div className="mt-0.5 font-mono font-semibold">
                             {st ? `${fmtFr(st.breakdown.presets_and_chains_mb)} Mo` : '—'}
                           </div>
@@ -1669,7 +1701,52 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             {(st?.counts.presets ?? 0) + (st?.counts.enterprise_templates ?? 0)} presets · {st?.counts.active_chains ?? 0} chaîne(s)
                           </div>
                         </div>
+
+                        <div className="rounded border border-outline-variant/60 bg-surface-container-lowest p-2.5">
+                          <div className="text-[10px] text-on-surface-variant">Runtime Nexus (venv/UI)</div>
+                          <div className="mt-0.5 font-mono font-semibold">
+                            {st?.breakdown.app_runtime_mb !== undefined ? `${fmtFr(st.breakdown.app_runtime_mb)} Mo` : '—'}
+                          </div>
+                          <div className="text-[10px] text-on-surface-variant">
+                            Environnement isolé
+                          </div>
+                        </div>
                       </div>
+
+                      {/* Liste des modèles installés sur disque avec suppression rapide */}
+                      {cluster && cluster.models.length > 0 && (
+                        <div className="space-y-1.5 border-t border-outline-variant/50 pt-2">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                            Modèles Ollama sur disque (libérer de l&apos;espace)
+                          </div>
+                          <div className="grid gap-1.5 sm:grid-cols-2">
+                            {cluster.models.map((m) => (
+                              <div
+                                key={m.id}
+                                className="flex items-center justify-between gap-2 rounded border border-outline-variant/50 bg-surface-container-lowest px-2.5 py-1.5 text-[11px]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="truncate font-mono font-medium text-on-surface">{m.name}</div>
+                                  <div className="text-[10px] text-on-surface-variant">
+                                    {fmtFr(m.vram_gb)} Go · {m.is_chef ? 'Orchestrateur actif' : m.active ? 'En VRAM' : 'Sur disque'}
+                                  </div>
+                                </div>
+                                {!m.is_chef && (
+                                  <button
+                                    type="button"
+                                    disabled={storageBusy === `del:${m.name}`}
+                                    onClick={() => handleDeleteDiskModel(m.name)}
+                                    title={`Supprimer ${m.name} du disque`}
+                                    className="shrink-0 rounded p-1 text-on-surface-variant transition hover:bg-error/15 hover:text-error disabled:opacity-40"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-on-surface-variant">
                         <span>

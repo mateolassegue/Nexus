@@ -279,8 +279,14 @@ async def execute_chain_real(
             continue
 
         # Nœuds `agent` et `tool`
-        # Si c'est un nœud vérificateur RAG (`tool`) et qu'aucun document RAG pertinent n'a été trouvé, on passe directement la réponse
-        if ntype == "tool" and not rag_context_text:
+        # Un nœud `tool` ne doit être sauté que s'il s'agit explicitement d'un vérificateur RAG
+        # sur une chaîne contenant un nœud RAG qui n'a retourné aucun document.
+        # Les outils autonomes (Auditeur Sécurité, Relecteur Qualité, Contrôle Qualité, Synthèse...) s'exécutent toujours !
+        has_rag_node = any(
+            isinstance(x, dict) and (x.get("data") or {}).get("node_type") == "rag"
+            for x in ordered_nodes
+        )
+        if ntype == "tool" and has_rag_node and not rag_context_text and "vérification technique" in label.lower():
             final_output = context_text
             continue
 

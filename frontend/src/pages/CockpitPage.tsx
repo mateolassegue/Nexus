@@ -182,6 +182,7 @@ export const CockpitPage: React.FC = () => {
   const [inactiveOpen, setInactiveOpen] = useState(false);
   const [archivesOpen, setArchivesOpen] = useState(false);
   const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogTab, setCatalogTab] = useState<'ecosystem' | 'templates'>('ecosystem');
   const [catalogTemplates, setCatalogTemplates] = useState<
     Array<{
       key: string;
@@ -189,20 +190,54 @@ export const CockpitPage: React.FC = () => {
       name: string;
       description: string;
       preferred_model: string;
+      tier_id?: string;
       use_rag: boolean;
       agents_count: number;
     }>
   >([]);
+  const [ecosystemInfo, setEcosystemInfo] = useState<{
+    detected_tier: { id: string; name: string; boss_model: string; embedding_model: string };
+    agents: Array<{
+      key: string;
+      name: string;
+      pole: string;
+      role: string;
+      skills: string[];
+      use_rag: boolean;
+      recommended_model: string;
+    }>;
+  } | null>(null);
   const [catalogSearch, setCatalogSearch] = useState('');
   const [deployingKey, setDeployingKey] = useState<string | null>(null);
 
   const openCatalogModal = async () => {
     setCatalogOpen(true);
     try {
-      const list = await apiFetch<typeof catalogTemplates>('/api/catalog/enterprise-templates');
+      const [list, eco] = await Promise.all([
+        apiFetch<typeof catalogTemplates>('/api/catalog/enterprise-templates').catch(() => []),
+        apiFetch<NonNullable<typeof ecosystemInfo>>('/api/catalog/ecosystem').catch(() => null),
+      ]);
       setCatalogTemplates(list);
+      if (eco) setEcosystemInfo(eco);
     } catch {
       // ignore
+    }
+  };
+
+  const handleDeployEcosystemAgent = async (agentKey: string, name: string) => {
+    setDeployingKey(agentKey);
+    try {
+      await apiFetch(
+        withTenantParam(`/api/catalog/ecosystem/agents/${agentKey}/deploy`, user?.role === 'admin_plateforme' ? activeTenantId : null),
+        { method: 'POST' },
+      );
+      setCatalogOpen(false);
+      await loadData();
+      notify(`Agent « ${name} » calibré et ajouté.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Échec du déploiement.');
+    } finally {
+      setDeployingKey(null);
     }
   };
 
@@ -215,7 +250,7 @@ export const CockpitPage: React.FC = () => {
       );
       setCatalogOpen(false);
       await loadData();
-      notify(`Chaîne « ${name} » ajoutée et activée.`);
+      notify(`Chaîne « ${name} » calibrée et activée.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Échec du déploiement.');
     } finally {
@@ -1751,19 +1786,45 @@ export const CockpitPage: React.FC = () => {
             onClick={(e) => e.stopPropagation()}
             className="flex h-[80vh] max-h-[680px] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface shadow-2xl"
           >
-            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-outline-variant bg-surface-container-low/60 px-5 py-3">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-outline-variant bg-surface-container-low/60 px-5 py-3">
               <div className="flex items-center gap-2">
-                <h2 className="font-headline text-sm font-bold">Ajouter une chaîne d&apos;agents</h2>
-                <span className="rounded-full border border-outline-variant bg-surface-container px-2 py-0.5 font-mono text-[10px] text-on-surface-variant">
-                  {catalogTemplates.length} modèles
-                </span>
+                <h2 className="font-headline text-sm font-bold">Ajouter des agents calibrés</h2>
+                {ecosystemInfo?.detected_tier && (
+                  <span className="rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-primary">
+                    {ecosystemInfo.detected_tier.id} · {ecosystemInfo.detected_tier.name}
+                  </span>
+                )}
+              </div>
+              <div className="inline-flex rounded-md border border-outline-variant bg-surface-container p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setCatalogTab('ecosystem')}
+                  className={`rounded px-2.5 py-1 font-semibold transition ${
+                    catalogTab === 'ecosystem'
+                      ? 'bg-primary text-on-primary'
+                      : 'text-on-surface-variant hover:text-on-surface'
+                  }`}
+                >
+                  10 Agents Spécialisés
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCatalogTab('templates')}
+                  className={`rounded px-2.5 py-1 font-semibold transition ${
+                    catalogTab === 'templates'
+                      ? 'bg-primary text-on-primary'
+                      : 'text-on-surface-variant hover:text-on-surface'
+                  }`}
+                >
+                  Chaînes Métier ({catalogTemplates.length})
+                </button>
               </div>
               <input
                 type="text"
                 value={catalogSearch}
                 onChange={(e) => setCatalogSearch(e.target.value)}
                 placeholder="Rechercher un métier (factures, support, code, RH, MoE...)"
-                className="w-64 rounded-md border border-outline-variant bg-surface-container-lowest px-2.5 py-1 text-xs text-on-surface outline-none focus:border-primary"
+                className="w-60 rounded-md border border-outline-variant bg-surface-container-lowest px-2.5 py-1 text-xs text-on-surface outline-none focus:border-primary"
               />
               <button
                 type="button"
@@ -1775,49 +1836,104 @@ export const CockpitPage: React.FC = () => {
             </div>
 
             <div className="flex-1 overflow-y-auto p-4">
-              <div className="grid gap-2.5 sm:grid-cols-2">
-                {catalogTemplates
-                  .filter((t) => {
-                    const q = catalogSearch.trim().toLowerCase();
-                    if (!q) return true;
-                    return (
-                      t.name.toLowerCase().includes(q) ||
-                      t.pole.toLowerCase().includes(q) ||
-                      t.description.toLowerCase().includes(q)
-                    );
-                  })
-                  .map((t) => (
-                    <div
-                      key={t.key}
-                      className="flex flex-col justify-between gap-2 rounded-lg border border-outline-variant bg-surface-container-low p-3.5 transition hover:border-primary/50"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-on-surface">{t.name}</span>
-                          <span className="shrink-0 rounded border border-outline-variant bg-surface-container px-1.5 py-0.5 text-[10px] text-on-surface-variant">
-                            {t.pole}
-                          </span>
+              {catalogTab === 'ecosystem' && ecosystemInfo ? (
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {ecosystemInfo.agents
+                    .filter((a) => {
+                      const q = catalogSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        a.name.toLowerCase().includes(q) ||
+                        a.pole.toLowerCase().includes(q) ||
+                        a.role.toLowerCase().includes(q) ||
+                        a.recommended_model.toLowerCase().includes(q)
+                      );
+                    })
+                    .map((a) => (
+                      <div
+                        key={a.key}
+                        className="flex flex-col justify-between gap-2 rounded-lg border border-outline-variant bg-surface-container-low p-3.5 transition hover:border-primary/50"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-on-surface">{a.name}</span>
+                            <span className="shrink-0 rounded border border-outline-variant bg-surface-container px-1.5 py-0.5 text-[10px] text-on-surface-variant">
+                              {a.pole}
+                            </span>
+                          </div>
+                          <p className="text-[11px] leading-relaxed text-on-surface-variant">{a.role}</p>
+                          <div className="flex flex-wrap gap-1">
+                            {a.skills.map((sk) => (
+                              <span
+                                key={sk}
+                                className="rounded bg-surface-container px-1.5 py-0.5 font-mono text-[9px] text-on-surface-variant"
+                              >
+                                {sk}
+                              </span>
+                            ))}
+                          </div>
                         </div>
-                        <p className="text-[11px] leading-relaxed text-on-surface-variant">
-                          {t.description}
-                        </p>
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <span className="font-mono text-[10px] font-semibold text-primary">
+                            {a.recommended_model} {a.use_rag ? '+ RAG' : ''}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={deployingKey === a.key}
+                            onClick={() => handleDeployEcosystemAgent(a.key, a.name)}
+                            className="rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-40"
+                          >
+                            {deployingKey === a.key ? 'Déploiement...' : 'Déployer'}
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center justify-between gap-2 pt-1">
-                        <span className="font-mono text-[10px] text-primary">
-                          {t.preferred_model} · {t.agents_count} bloc(s)
-                        </span>
-                        <button
-                          type="button"
-                          disabled={deployingKey === t.key}
-                          onClick={() => handleDeployTemplate(t.key, t.name)}
-                          className="rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-40"
-                        >
-                          {deployingKey === t.key ? 'Ajout...' : 'Déployer'}
-                        </button>
+                    ))}
+                </div>
+              ) : (
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {catalogTemplates
+                    .filter((t) => {
+                      const q = catalogSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        t.name.toLowerCase().includes(q) ||
+                        t.pole.toLowerCase().includes(q) ||
+                        t.description.toLowerCase().includes(q)
+                      );
+                    })
+                    .map((t) => (
+                      <div
+                        key={t.key}
+                        className="flex flex-col justify-between gap-2 rounded-lg border border-outline-variant bg-surface-container-low p-3.5 transition hover:border-primary/50"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-on-surface">{t.name}</span>
+                            <span className="shrink-0 rounded border border-outline-variant bg-surface-container px-1.5 py-0.5 text-[10px] text-on-surface-variant">
+                              {t.pole}
+                            </span>
+                          </div>
+                          <p className="text-[11px] leading-relaxed text-on-surface-variant">
+                            {t.description}
+                          </p>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <span className="font-mono text-[10px] text-primary">
+                            {t.preferred_model} · {t.agents_count} bloc(s){t.tier_id ? ` · ${t.tier_id}` : ''}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={deployingKey === t.key}
+                            onClick={() => handleDeployTemplate(t.key, t.name)}
+                            className="rounded-md bg-primary px-2.5 py-1 text-[11px] font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-40"
+                          >
+                            {deployingKey === t.key ? 'Ajout...' : 'Déployer'}
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
-              </div>
+                    ))}
+                </div>
+              )}
             </div>
           </div>
         </div>

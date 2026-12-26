@@ -36,6 +36,63 @@ BACKEND_DIR = ROOT_DIR / "backend"
 FRONTEND_DIR = ROOT_DIR / "frontend"
 VENV_DIR = ROOT_DIR / ".venv"
 DEFAULT_PORTS: List[int] = [80, 8000, 8080, 8088, 8888, 3000, 5000, 9000, 8001, 8002]
+CONTAINER_PORTS: List[int] = [8000, 8080, 8088, 8888, 3000, 5000, 9000, 8001, 8002, 80]
+
+
+def is_colab_or_container() -> bool:
+    """Détecte un runtime Google Colab ou conteneur Docker où le port 8000 est prioritaire sur 80."""
+    if os.environ.get("COLAB_RELEASE_TAG") or os.environ.get("COLAB_GPU") or Path("/content").is_dir():
+        return True
+    if Path("/.dockerenv").is_file():
+        return True
+    return False
+
+
+def detect_tier_summary(ram_total: float, ram_avail: float, gpu_name: str, vram_total: float, vram_free: float) -> Dict[str, object]:
+    """Calcule le palier matériel T1..T10 cohérent avec backend/app/data/ecosystem_presets.py."""
+    is_apple_unified = (platform.system() == "Darwin" and vram_total <= 0)
+    reserve_os = min(8.0, max(2.0, ram_total * 0.18))
+
+    if vram_total > 0 and not is_apple_unified:
+        # GPU dédié NVIDIA : la capacité rapide et le nombre de modèles chauds dépendent de la VRAM GPU
+        if vram_total >= 90.0:
+            return {"id": "T10", "name": "Station IA Pro (~10 000 €)", "boss": "qwen3:30b-a3b", "embed": "bge-m3", "max_models": 5, "ref_gb": round(max(0.0, vram_free - 0.5), 1), "ref_kind": "VRAM GPU"}
+        if vram_total >= 64.0:
+            return {"id": "T9", "name": "Serveur IA 96 – 128 Go", "boss": "mistral-small:24b", "embed": "bge-m3", "max_models": 4, "ref_gb": round(max(0.0, vram_free - 0.5), 1), "ref_kind": "VRAM GPU"}
+        if vram_total >= 32.0:
+            return {"id": "T8", "name": "Station Bi-GPU / 48 – 64 Go", "boss": "qwen3.5:9b-q4_K_M", "embed": "bge-m3", "max_models": 3, "ref_gb": round(max(0.0, vram_free - 0.5), 1), "ref_kind": "VRAM GPU"}
+        if vram_total >= 19.5:
+            return {"id": "T6", "name": "Station GPU 24 Go (L4 / RTX 4090)", "boss": "qwen3.5:9b-q4_K_M", "embed": "bge-m3", "max_models": 2, "ref_gb": round(max(0.0, vram_free - 0.5), 1), "ref_kind": "VRAM GPU"}
+        if vram_total >= 14.0:
+            return {"id": "T5", "name": "Workstation GPU 16 Go", "boss": "qwen3.5:4b", "embed": "bge-m3", "max_models": 2, "ref_gb": round(max(0.0, vram_free - 0.5), 1), "ref_kind": "VRAM GPU"}
+        if vram_total >= 9.5:
+            return {"id": "T4", "name": "PC GPU Intermédiaire (12 Go VRAM)", "boss": "qwen3.5:4b", "embed": "nomic-embed-text:latest", "max_models": 2, "ref_gb": round(max(0.0, vram_free - 0.5), 1), "ref_kind": "VRAM GPU"}
+        if vram_total >= 6.5:
+            return {"id": "T3", "name": "PC GPU Entrée (8 Go VRAM)", "boss": "lfm3:1.7b", "embed": "nomic-embed-text:latest", "max_models": 2, "ref_gb": round(max(0.0, vram_free - 0.5), 1), "ref_kind": "VRAM GPU"}
+        return {"id": "T1", "name": "Mini / Edge", "boss": "lfm3:1.7b", "embed": "nomic-embed-text:latest", "max_models": 1, "ref_gb": round(max(0.0, vram_free - 0.5), 1), "ref_kind": "VRAM GPU"}
+
+    usable_ram = round(max(0.0, ram_avail - reserve_os), 1)
+    if is_apple_unified:
+        usable_ram = round(min(ram_total * 0.78, usable_ram), 1)
+    ref_kind = "mémoire unifiée" if is_apple_unified else "RAM"
+
+    if usable_ram >= 135.0:
+        return {"id": "T10", "name": "Station IA Pro", "boss": "qwen3:30b-a3b", "embed": "bge-m3", "max_models": 5, "ref_gb": usable_ram, "ref_kind": ref_kind}
+    if usable_ram >= 72.0:
+        return {"id": "T9", "name": "Serveur IA 96 – 128 Go", "boss": "mistral-small:24b", "embed": "bge-m3", "max_models": 4, "ref_gb": usable_ram, "ref_kind": ref_kind}
+    if usable_ram >= 38.0:
+        return {"id": "T8", "name": "Station 48 – 64 Go", "boss": "qwen3.5:9b-q4_K_M", "embed": "bge-m3", "max_models": 3, "ref_gb": usable_ram, "ref_kind": ref_kind}
+    if usable_ram >= 22.0 and is_apple_unified:
+        return {"id": "T7", "name": "Apple Silicon 32 – 36 Go unifiés", "boss": "qwen3.5:9b-q4_K_M", "embed": "bge-m3", "max_models": 2, "ref_gb": usable_ram, "ref_kind": ref_kind}
+    if usable_ram >= 22.0:
+        return {"id": "T6", "name": "Station RAM 32+ Go", "boss": "qwen3.5:9b-q4_K_M", "embed": "bge-m3", "max_models": 2, "ref_gb": usable_ram, "ref_kind": ref_kind}
+    if usable_ram >= 14.0:
+        return {"id": "T5", "name": "Workstation 16+ Go", "boss": "qwen3.5:4b", "embed": "bge-m3", "max_models": 2, "ref_gb": usable_ram, "ref_kind": ref_kind}
+    if usable_ram >= 9.5:
+        return {"id": "T4", "name": "Intermédiaire 12+ Go", "boss": "qwen3.5:4b", "embed": "nomic-embed-text:latest", "max_models": 2, "ref_gb": usable_ram, "ref_kind": ref_kind}
+    if usable_ram >= 6.5:
+        return {"id": "T2", "name": "Portable Bureautique (16 Go RAM)", "boss": "lfm3:1.7b", "embed": "nomic-embed-text:latest", "max_models": 1, "ref_gb": usable_ram, "ref_kind": ref_kind}
+    return {"id": "T1", "name": "Mini / Edge (8 Go RAM)", "boss": "lfm3:1.7b", "embed": "nomic-embed-text:latest", "max_models": 1, "ref_gb": usable_ram, "ref_kind": ref_kind}
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +231,7 @@ def select_first_free_port(host: str, candidates: List[int]) -> int:
 # Préparation de l'environnement (.env, venv, frontend, Ollama)
 # ---------------------------------------------------------------------------
 
-def ensure_backend_env() -> Path:
+def ensure_backend_env(embedding_model: str = "nomic-embed-text:latest") -> Path:
     """Crée backend/.env avec des secrets uniques et une config locale prête à l'emploi."""
     env_file = BACKEND_DIR / ".env"
     if env_file.is_file():
@@ -195,12 +252,12 @@ def ensure_backend_env() -> Path:
         "COOKIE_SECURE=false",
         "DATABASE_URL=sqlite:///./data/tekhnica.db",
         "EMBEDDING_ENDPOINT=http://127.0.0.1:11434/v1",
-        "EMBEDDING_MODEL=nomic-embed-text:latest",
+        f"EMBEDDING_MODEL={embedding_model}",
         f"NAS_ROOT_PATH={nas_demo}",
         "",
     ])
     env_file.write_text(content, encoding="utf-8")
-    print(f"[Nexus] Configuration créée : {env_file}")
+    print(f"[Nexus] Configuration créée : {env_file} (embeddings={embedding_model})")
     return env_file
 
 
@@ -260,10 +317,18 @@ def ensure_python_venv() -> Path:
     if not vpy.is_file():
         print(f"[Nexus] Création de l'environnement Python isolé ({VENV_DIR})...")
         created = False
+        # Teste silencieusement si python3 -m venv + ensurepip fonctionne (évite un crash bruyant sur Ubuntu/Colab)
         try:
-            subprocess.check_call([sys.executable, "-m", "venv", str(VENV_DIR)])
-            # Vérifie que pip est bien disponible dans le venv
-            subprocess.check_call([str(vpy), "-m", "pip", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.check_call(
+                [sys.executable, "-m", "venv", str(VENV_DIR)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            subprocess.check_call(
+                [str(vpy), "-m", "pip", "--version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             created = True
         except Exception:
             if VENV_DIR.exists():
@@ -271,22 +336,22 @@ def ensure_python_venv() -> Path:
 
         if not created:
             print("[Nexus] Fallback sur virtualenv (compatible Ubuntu/Colab sans python3-venv)...")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "virtualenv"])
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "virtualenv"])
             subprocess.check_call([sys.executable, "-m", "virtualenv", "-q", str(VENV_DIR)])
 
     req_file = BACKEND_DIR / "requirements.txt"
     req_hash = hashlib.sha256(req_file.read_bytes()).hexdigest()[:16]
     hash_marker = VENV_DIR / ".requirements_hash"
     if not hash_marker.is_file() or hash_marker.read_text(encoding="utf-8").strip() != req_hash:
-        print("[Nexus] Installation des dépendances backend Python...")
-        subprocess.check_call([str(vpy), "-m", "pip", "install", "-q", "-r", str(req_file)])
+        print("[Nexus] Installation des dépendances backend Python (--no-cache-dir)...")
+        subprocess.check_call([str(vpy), "-m", "pip", "install", "--no-cache-dir", "-q", "-r", str(req_file)])
         hash_marker.write_text(req_hash, encoding="utf-8")
 
     return vpy
 
 
-def ensure_frontend_build(rebuild: bool = False) -> None:
-    """Compile le frontend React dans frontend/dist si absent ou demandé."""
+def ensure_frontend_build(rebuild: bool = False, keep_node_modules: bool = False) -> None:
+    """Compile le frontend React dans frontend/dist si absent ou demandé, puis libère l'espace build."""
     dist_index = FRONTEND_DIR / "dist" / "index.html"
     if dist_index.is_file() and not rebuild:
         return
@@ -299,12 +364,29 @@ def ensure_frontend_build(rebuild: bool = False) -> None:
         print("        Installez Node.js 20+ (https://nodejs.org) puis relancez `python3 nexus.py`.")
         return
 
-    if not (FRONTEND_DIR / "node_modules").is_dir():
-        print("[Nexus] Installation des dépendances frontend (npm)...")
-        subprocess.check_call([npm_cmd, "install", "--no-audit", "--no-fund", "--silent"], cwd=str(FRONTEND_DIR))
+    tmp_npm_cache = Path(os.environ.get("TEMP", "/tmp")) / "nexus-npm-cache"
+    node_modules_dir = FRONTEND_DIR / "node_modules"
+    installed_now = False
+    try:
+        if not node_modules_dir.is_dir():
+            print("[Nexus] Installation des dépendances frontend (npm, cache temporaire)...")
+            install_cmd = (
+                [npm_cmd, "ci", "--no-audit", "--no-fund", "--silent", "--cache", str(tmp_npm_cache)]
+                if (FRONTEND_DIR / "package-lock.json").is_file()
+                else [npm_cmd, "install", "--no-audit", "--no-fund", "--silent", "--cache", str(tmp_npm_cache)]
+            )
+            subprocess.check_call(install_cmd, cwd=str(FRONTEND_DIR))
+            installed_now = True
 
-    print("[Nexus] Compilation de l'interface web Nexus...")
-    subprocess.check_call([npm_cmd, "run", "build"], cwd=str(FRONTEND_DIR))
+        print("[Nexus] Compilation de l'interface web Nexus...")
+        subprocess.check_call([npm_cmd, "run", "build"], cwd=str(FRONTEND_DIR))
+    finally:
+        if tmp_npm_cache.exists():
+            shutil.rmtree(tmp_npm_cache, ignore_errors=True)
+        # Supprime node_modules (~150 Mo) après compilation réussie (dist/ ne pèse que ~1,2 Mo)
+        if installed_now and not keep_node_modules and dist_index.is_file() and node_modules_dir.is_dir():
+            print("[Nexus] Nettoyage de frontend/node_modules après compilation (gain ~150 Mo disque)...")
+            shutil.rmtree(node_modules_dir, ignore_errors=True)
 
 
 def ensure_ollama_running(max_models: int) -> bool:
@@ -321,8 +403,9 @@ def ensure_ollama_running(max_models: int) -> bool:
     env = os.environ.copy()
     env.setdefault("OLLAMA_FLASH_ATTENTION", "1")
     env.setdefault("OLLAMA_KV_CACHE_TYPE", "q8_0")
+    env.setdefault("OLLAMA_KEEP_ALIVE", "10m")
     env.setdefault("OLLAMA_MAX_LOADED_MODELS", str(max_models))
-    print(f"[Nexus] Démarrage d'Ollama local (OLLAMA_MAX_LOADED_MODELS={max_models})...")
+    print(f"[Nexus] Démarrage d'Ollama local (OLLAMA_MAX_LOADED_MODELS={max_models}, KV=q8_0)...")
     log_path = Path(os.environ.get("TEMP", "/tmp")) / "nexus-ollama.log"
     with open(log_path, "ab") as log_f:
         subprocess.Popen(
@@ -364,6 +447,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--storage-limit", type=float, default=None, help="Quota manuel stockage en Go")
     p.add_argument("--skip-build", action="store_true", help="Ne pas compiler le frontend")
     p.add_argument("--rebuild", action="store_true", help="Forcer la recompilation du frontend")
+    p.add_argument("--keep-node-modules", action="store_true", help="Conserver frontend/node_modules après la compilation (dev)")
     p.add_argument("--no-ollama", action="store_true", help="Ne pas démarrer Ollama automatiquement")
     p.add_argument("--open", dest="open_browser", action="store_true", help="Ouvrir le navigateur automatiquement")
     p.add_argument("--check", action="store_true", help="Afficher le diagnostic matériel/réseau et quitter sans démarrer le serveur")
@@ -373,23 +457,26 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
 
-    # 1. Scan dynamique de la machine (2 environnements)
+    # 1. Scan dynamique de la machine (2 environnements + palier T1..T10)
     ram_total, ram_avail = detect_ram_gb()
     gpu_name, vram_total, vram_free = detect_gpu_vram_gb()
     disk_total, disk_free = detect_disk_gb()
     lan_ip = detect_lan_ip()
 
-    dynamic_mem = round(vram_free + max(0.0, ram_avail - min(8.0, max(2.0, ram_total * 0.18))), 1)
-    max_models = 5 if dynamic_mem >= 48 else (3 if dynamic_mem >= 24 else (2 if dynamic_mem >= 12 else 1))
+    tier = detect_tier_summary(ram_total, ram_avail, gpu_name, vram_total, vram_free)
+    max_models = int(tier["max_models"])
+    ref_mem_gb = float(tier["ref_gb"])
+    ref_mem_kind = str(tier["ref_kind"])
 
-    # 2. Liste ordonnée de ports (port demandé en priorité, puis liste de secours)
+    # 2. Liste ordonnée de ports (port demandé en priorité, 8000 en priorité dans Colab/Docker, 80 sur LAN)
     candidates: List[int] = []
     if args.port:
         candidates.append(args.port)
     env_port = os.environ.get("NEXUS_PORT", "").strip()
     if env_port.isdigit() and int(env_port) not in candidates:
         candidates.append(int(env_port))
-    parsed_list = [int(x.strip()) for x in args.ports.split(",") if x.strip().isdigit()] if args.ports else DEFAULT_PORTS
+    default_list = CONTAINER_PORTS if is_colab_or_container() else DEFAULT_PORTS
+    parsed_list = [int(x.strip()) for x in args.ports.split(",") if x.strip().isdigit()] if args.ports else default_list
     for p in parsed_list:
         if p not in candidates:
             candidates.append(p)
@@ -401,8 +488,10 @@ def main() -> int:
     print("=" * 68)
     print("  NEXUS — Plateforme IA Locale Autonome")
     print("=" * 68)
+    print(f"  Palier détecté               : {tier['id']} · {tier['name']}")
+    print(f"  Boss / Embeddings calibrés   : {tier['boss']} · {tier['embed']}")
     print(f"  Env 1 · Mémoire (Modèles IA) : RAM {ram_avail}/{ram_total} Go libre | GPU {gpu_name} ({vram_free}/{vram_total} Go VRAM libre)")
-    print(f"          Budget dynamique     : ~{dynamic_mem} Go dispos -> {max_models} modèle(s) chaud(s) recommandé(s)")
+    print(f"          Budget rapide ({ref_mem_kind}) : ~{ref_mem_gb} Go -> {max_models} modèle(s) chaud(s) max (zéro swap)")
     print(f"  Env 2 · Stockage (IA/Presets): {disk_free}/{disk_total} Go libres sur le disque")
     print(f"  Réseau · IP appareil         : {lan_ip} (port sélectionné : {active_port})")
     print(f"           Accès réseau (LAN)  : {access_url}")
@@ -413,14 +502,14 @@ def main() -> int:
         return 0
 
     # 3. Auto-configuration & build
-    ensure_backend_env()
+    ensure_backend_env(embedding_model=str(tier["embed"]))
     apply_initial_resource_policy(args)
     vpy = ensure_python_venv()
     if not args.skip_build:
-        ensure_frontend_build(rebuild=args.rebuild)
+        ensure_frontend_build(rebuild=args.rebuild, keep_node_modules=args.keep_node_modules)
     if not args.no_ollama:
         ollama_ok = ensure_ollama_running(max_models)
-        print(f"[Nexus] Ollama local : {'en ligne (127.0.0.1:11434)' if ollama_ok else 'non détecté (mode démo/connecteur distant)'}")
+        print(f"[Nexus] Ollama local : {'en ligne (127.0.0.1:11434)' if ollama_ok else 'non détecté (installez Ollama : https://ollama.com)'}")
 
     # 4. Lancement du serveur web unifié (API + Frontend compilé)
     env = os.environ.copy()

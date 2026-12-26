@@ -17,7 +17,7 @@ from app.data.ecosystem_presets import (
     get_ecosystem_agent,
     resolve_agent_for_tier,
 )
-from app.data.enterprise_library import ENTERPRISE_CHAIN_TEMPLATES
+from app.data.enterprise_library import ENTERPRISE_CHAIN_TEMPLATES, resolve_template_for_tier
 from app.database import get_db
 from app.models import AgentChain, ChainVersion, Connector, Preset, Tenant, User
 from app.routers.chef import _bg_activate_chain_models
@@ -73,6 +73,7 @@ def get_ecosystem_library(
 @router.post("/ecosystem/agents/{agent_key}/deploy", status_code=201, summary="Déployer 1-clic un des 10 agents spécialisés adapté au palier mémoire")
 async def deploy_ecosystem_agent(
     agent_key: str,
+    background_tasks: BackgroundTasks,
     tier: Optional[str] = Query(default=None),
     tenant_id: Optional[str] = Query(default=None),
     user: User = Depends(get_current_user),
@@ -173,6 +174,7 @@ async def deploy_ecosystem_agent(
     db.commit()
     db.refresh(new_chain)
 
+    background_tasks.add_task(_bg_activate_chain_models, nodes)
     log_audit(db, user.email, "ECOSYSTEM_AGENT_DEPLOYED", "chain", new_chain.id, eff_tid, detail=f"{agent_key}@{active_tier_id}:{resolved['recommended_model']}")
     await ws_manager.broadcast_tenant(
         eff_tid,
@@ -286,26 +288,41 @@ async def benchmark_ecosystem_agent(
     }
 
 
-@router.get("/enterprise-templates", summary="Lister toute la bibliothèque de chaînes d'agents d'entreprise")
-def list_enterprise_templates(_user: User = Depends(get_current_user)):
-    return [
-        {
-            "key": t["key"],
-            "pole": t["pole"],
-            "name": t["name"],
-            "description": t["description"],
-            "preferred_model": t["preferred_model"],
-            "use_rag": bool(t.get("use_rag")),
-            "agents_count": len(t["agents"]) + (1 if t.get("use_rag") else 0),
-        }
-        for t in ENTERPRISE_CHAIN_TEMPLATES
-    ]
+@router.get("/enterprise-templates", summary="Lister toute la bibliothèque de chaînes d'agents d'entreprise (calibrées sur le palier matériel)")
+def list_enterprise_templates(
+    tier: Optional[str] = Query(default=None, description="Forcer un palier T1..T10"),
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    gpus = read_nvidia_gpus()
+    ram = read_system_ram()
+    res = evaluate_resources(db, gpus, ram, [], [])
+    active_tier_id = (tier.strip().upper() if tier else res["hardware_tier"]["id"])
+
+    out = []
+    for t in ENTERPRISE_CHAIN_TEMPLATES:
+        rt = resolve_template_for_tier(t, active_tier_id)
+        out.append({
+            "key": rt["key"],
+            "pole": rt["pole"],
+            "name": rt["name"],
+            "description": rt["description"],
+            "preferred_model": rt["preferred_model"],
+            "embedding_model": rt["embedding_model"],
+            "tier_id": rt["tier_id"],
+            "tier_name": rt["tier_name"],
+            "unique_models": rt["unique_models"],
+            "use_rag": bool(rt.get("use_rag")),
+            "agents_count": len(rt["resolved_agents"]) + (1 if rt.get("use_rag") else 0),
+        })
+    return out
 
 
-@router.post("/enterprise-templates/{key}/deploy", status_code=201, summary="Déployer 1-clic une chaîne d'entreprise")
+@router.post("/enterprise-templates/{key}/deploy", status_code=201, summary="Déployer 1-clic une chaîne d'entreprise adaptée au palier matériel")
 async def deploy_enterprise_template(
     key: str,
     background_tasks: BackgroundTasks,
+    tier: Optional[str] = Query(default=None),
     tenant_id: Optional[str] = Query(default=None),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -321,6 +338,12 @@ async def deploy_enterprise_template(
             raise HTTPException(status_code=400, detail="Aucune entreprise configurée.")
         eff_tid = first_t.id
 
+    gpus = read_nvidia_gpus()
+    ram = read_system_ram()
+    res = evaluate_resources(db, gpus, ram, [], [])
+    active_tier_id = (tier.strip().upper() if tier else res["hardware_tier"]["id"])
+    resolved_tpl = resolve_template_for_tier(tpl, active_tier_id)
+
     ollama_conn = (
         db.query(Connector)
         .filter(Connector.tenant_id == eff_tid, Connector.connector_type == "ollama")
@@ -333,7 +356,7 @@ async def deploy_enterprise_template(
     edges = []
     prev_id: Optional[str] = None
     x_pos = 80
-    if tpl.get("use_rag"):
+    if resolved_tpl.get("use_rag"):
         rag_id = f"rag-{uuid.uuid4().hex[:6]}"
         nodes.append({
             "id": rag_id,
@@ -343,7 +366,7 @@ async def deploy_enterprise_template(
                 "label": "Salle d'archives RAG",
                 "node_type": "rag",
                 "role": "Recherche vectorielle dans Obsidian & Base Clients.",
-                "model": "nomic-embed-text:latest",
+                "model": resolved_tpl["embedding_model"],
                 "status": "operational",
                 "metrics": {"ttft_ms": 45, "tokens_per_sec": 0, "tokens_total": 0, "success_rate": 100.0, "executions": 0},
             },
@@ -351,10 +374,11 @@ async def deploy_enterprise_template(
         prev_id = rag_id
         x_pos += 260
 
-    if tpl.get("parallel") and len(tpl["agents"]) >= 3:
+    r_agents = resolved_tpl["resolved_agents"]
+    if resolved_tpl.get("parallel") and len(r_agents) >= 3:
         # Topologie parallèle : les agents 0..N-2 travaillent simultanément puis convergent vers le dernier agent
         branch_ids = []
-        for idx, (a_label, a_type, a_role, a_prompt, a_temp) in enumerate(tpl["agents"][:-1]):
+        for idx, ag in enumerate(r_agents[:-1]):
             nid = f"ag-{uuid.uuid4().hex[:6]}"
             branch_ids.append(nid)
             nodes.append({
@@ -362,39 +386,49 @@ async def deploy_enterprise_template(
                 "type": "agentNode",
                 "position": {"x": x_pos, "y": 80 + idx * 140},
                 "data": {
-                    "label": a_label,
-                    "node_type": a_type,
-                    "role": a_role,
-                    "system_prompt": a_prompt,
+                    "label": ag["label"],
+                    "node_type": ag["node_type"],
+                    "role": ag["role"],
+                    "skills": ag["skills"],
+                    "system_prompt": ag["system_prompt"],
                     "connector_id": base_conn_id,
                     "connector_type": "ollama",
                     "connector_name": base_conn_name,
-                    "model": tpl["preferred_model"],
-                    "temperature": a_temp,
+                    "model": ag["model"],
+                    "temperature": ag["temperature"],
                     "max_context": 16384,
-                    "timeout_sec": 45,
+                    "timeout_sec": 60,
                     "status": "operational",
                     "metrics": {"ttft_ms": 180, "tokens_per_sec": 42.0, "tokens_total": 0, "success_rate": 100.0, "executions": 0},
                 },
             })
-        a_label, a_type, a_role, a_prompt, a_temp = tpl["agents"][-1]
+            if prev_id:
+                edges.append({
+                    "id": f"e-{uuid.uuid4().hex[:6]}",
+                    "source": prev_id,
+                    "target": nid,
+                    "animated": True,
+                    "data": {"status": "ok"},
+                })
+        last_ag = r_agents[-1]
         synth_id = f"ag-{uuid.uuid4().hex[:6]}"
         nodes.append({
             "id": synth_id,
             "type": "agentNode",
             "position": {"x": x_pos + 280, "y": 140},
             "data": {
-                "label": a_label,
-                "node_type": a_type,
-                "role": a_role,
-                "system_prompt": a_prompt,
+                "label": last_ag["label"],
+                "node_type": last_ag["node_type"],
+                "role": last_ag["role"],
+                "skills": last_ag["skills"],
+                "system_prompt": last_ag["system_prompt"],
                 "connector_id": base_conn_id,
                 "connector_type": "ollama",
                 "connector_name": base_conn_name,
-                "model": tpl["preferred_model"],
-                "temperature": a_temp,
+                "model": last_ag["model"],
+                "temperature": last_ag["temperature"],
                 "max_context": 16384,
-                "timeout_sec": 45,
+                "timeout_sec": 60,
                 "status": "operational",
                 "metrics": {"ttft_ms": 180, "tokens_per_sec": 42.0, "tokens_total": 0, "success_rate": 100.0, "executions": 0},
             },
@@ -408,24 +442,25 @@ async def deploy_enterprise_template(
                 "data": {"status": "ok"},
             })
     else:
-        for a_label, a_type, a_role, a_prompt, a_temp in tpl["agents"]:
+        for ag in r_agents:
             nid = f"ag-{uuid.uuid4().hex[:6]}"
             nodes.append({
                 "id": nid,
                 "type": "agentNode",
                 "position": {"x": x_pos, "y": 140},
                 "data": {
-                    "label": a_label,
-                    "node_type": a_type,
-                    "role": a_role,
-                    "system_prompt": a_prompt,
+                    "label": ag["label"],
+                    "node_type": ag["node_type"],
+                    "role": ag["role"],
+                    "skills": ag["skills"],
+                    "system_prompt": ag["system_prompt"],
                     "connector_id": base_conn_id,
                     "connector_type": "ollama",
                     "connector_name": base_conn_name,
-                    "model": tpl["preferred_model"],
-                    "temperature": a_temp,
+                    "model": ag["model"],
+                    "temperature": ag["temperature"],
                     "max_context": 16384,
-                    "timeout_sec": 45,
+                    "timeout_sec": 60,
                     "status": "operational",
                     "metrics": {"ttft_ms": 180, "tokens_per_sec": 42.0, "tokens_total": 0, "success_rate": 100.0, "executions": 0},
                 },
@@ -444,9 +479,9 @@ async def deploy_enterprise_template(
     new_chain = AgentChain(
         id=f"chain-{uuid.uuid4().hex[:8]}",
         tenant_id=eff_tid,
-        name=tpl["name"],
-        category=tpl["pole"],
-        description=tpl["description"],
+        name=f"{resolved_tpl['name']} ({active_tier_id})",
+        category=resolved_tpl["pole"],
+        description=f"{resolved_tpl['description']} [Calibré {active_tier_id}]",
         status="operational",
         version=1,
         nodes=nodes,
@@ -458,12 +493,12 @@ async def deploy_enterprise_template(
     db.refresh(new_chain)
 
     background_tasks.add_task(_bg_activate_chain_models, nodes)
-    log_audit(db, user.email, "CHAIN_CREATED", "chain", new_chain.id, eff_tid, detail=f"Déploiement : {new_chain.name}")
+    log_audit(db, user.email, "CHAIN_CREATED", "chain", new_chain.id, eff_tid, detail=f"Déploiement : {new_chain.name} ({active_tier_id})")
     await ws_manager.broadcast_tenant(
         eff_tid,
         {"type": "chain_updated", "chain_id": new_chain.id, "version": 1, "status": "operational"},
     )
-    return {"id": new_chain.id, "name": new_chain.name, "status": "operational"}
+    return {"id": new_chain.id, "name": new_chain.name, "tier": active_tier_id, "models": resolved_tpl["unique_models"], "status": "operational"}
 
 
 @router.get("", response_model=List[PresetOut], summary="Lister les presets globaux filtrables par métier")

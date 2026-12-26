@@ -385,8 +385,10 @@ export interface ResourceStorageEnv {
     models_disk_gb: number;
     ai_memory_gb: number;
     presets_and_chains_gb: number;
+    app_runtime_gb?: number;
     ai_memory_mb: number;
     presets_and_chains_mb: number;
+    app_runtime_mb?: number;
   };
   counts: {
     models_installed: number;
@@ -471,8 +473,18 @@ export interface ClusterOnboarding {
   starter_intents: OnboardingStarterIntent[];
 }
 
+export interface HardwareTierInfo {
+  id: string;
+  name: string;
+  boss_model: string;
+  embedding_model: string;
+  recommended_max_models: number;
+  multi_agent_strategy: string;
+}
+
 export interface ClusterResources {
   scanned_at: string;
+  hardware_tier?: HardwareTierInfo;
   network: ClusterNetworkInfo;
   memory_env: ResourceMemoryEnv;
   storage_env: ResourceStorageEnv;

@@ -12,7 +12,7 @@ import uuid
 import httpx
 from sqlalchemy.orm import Session
 
-from app.data.enterprise_library import format_catalog_menu, match_enterprise_template
+from app.data.enterprise_library import format_catalog_menu, match_enterprise_template, resolve_template_for_tier
 from app.models import AgentChain, ChefProposal, Connector
 from app.services.ai_connector import chat_completion_optional
 
@@ -291,15 +291,21 @@ async def build_chef_proposal(
                 }
 
             if tpl is not None:
+                from app.services.resource_manager import evaluate_resources, read_nvidia_gpus, read_system_ram
+                res_hw = evaluate_resources(db, read_nvidia_gpus(), read_system_ram(), [], [])
+                tier_id = res_hw["hardware_tier"]["id"]
+                resolved_tpl = resolve_template_for_tier(tpl, tier_id)
+
                 base_conn_id = ollama_conn.id if ollama_conn else ""
                 base_conn_type = ollama_conn.connector_type if ollama_conn else "ollama"
                 base_conn_name = ollama_conn.name if ollama_conn else "Ollama local"
-                chosen_model = tpl["preferred_model"]
+                chosen_model = resolved_tpl["preferred_model"]
+                embed_model = resolved_tpl["embedding_model"]
                 chain_nodes = []
                 chain_edges = []
                 prev_id: Optional[str] = None
                 x_pos = 80
-                if tpl.get("use_rag"):
+                if resolved_tpl.get("use_rag"):
                     rag_id = f"rag-{uuid.uuid4().hex[:6]}"
                     chain_nodes.append({
                         "id": rag_id,
@@ -309,31 +315,32 @@ async def build_chef_proposal(
                             "label": "Salle d'archives RAG",
                             "node_type": "rag",
                             "role": "Recherche vectorielle dans Obsidian & Base Clients.",
-                            "model": "nomic-embed-text:latest",
+                            "model": embed_model,
                             "status": "operational",
                             "metrics": {"ttft_ms": 45, "tokens_per_sec": 0, "tokens_total": 0, "success_rate": 100.0, "executions": 0},
                         },
                     })
                     prev_id = rag_id
                     x_pos += 260
-                for a_label, a_type, a_role, a_prompt, a_temp in tpl["agents"]:
+                for ag in resolved_tpl["resolved_agents"]:
                     nid = f"ag-{uuid.uuid4().hex[:6]}"
                     chain_nodes.append({
                         "id": nid,
                         "type": "agentNode",
                         "position": {"x": x_pos, "y": 140},
                         "data": {
-                            "label": a_label,
-                            "node_type": a_type,
-                            "role": a_role,
-                            "system_prompt": a_prompt,
+                            "label": ag["label"],
+                            "node_type": ag["node_type"],
+                            "role": ag["role"],
+                            "skills": ag["skills"],
+                            "system_prompt": ag["system_prompt"],
                             "connector_id": base_conn_id,
                             "connector_type": base_conn_type,
                             "connector_name": base_conn_name,
-                            "model": chosen_model,
-                            "temperature": a_temp,
+                            "model": ag["model"],
+                            "temperature": ag["temperature"],
                             "max_context": 16384,
-                            "timeout_sec": 45,
+                            "timeout_sec": 60,
                             "status": "operational",
                             "metrics": {"ttft_ms": 180, "tokens_per_sec": 42.0, "tokens_total": 0, "success_rate": 100.0, "executions": 0},
                         },
@@ -349,13 +356,14 @@ async def build_chef_proposal(
                     prev_id = nid
                     x_pos += 260
 
+                models_summary = ", ".join(resolved_tpl["unique_models"])
                 new_chains_spec.append({
-                    "name": tpl["name"],
-                    "category": tpl["pole"],
-                    "description": tpl["description"],
+                    "name": f"{resolved_tpl['name']} ({tier_id})",
+                    "category": resolved_tpl["pole"],
+                    "description": f"{resolved_tpl['description']} [Calibré {tier_id} : {models_summary}]",
                     "nodes": chain_nodes,
                     "edges": chain_edges,
-                    "model_label": f"{chosen_model} ({len(tpl['agents'])} agent(s))",
+                    "model_label": f"{chosen_model} ({tier_id} · {len(resolved_tpl['resolved_agents'])} agent(s))",
                 })
             elif False:
                 # 1 seul gros modèle MoE / principal chaud partagé entre 3 agents spécialisés (Prefix Caching)

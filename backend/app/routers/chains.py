@@ -225,21 +225,31 @@ async def update_chain(
 
 
 async def _bg_unload_orphaned_models(keep_models: set[str]) -> None:
-    """Décharge d'Ollama tout modèle qui n'est plus utilisé par aucune chaîne active (garde toujours lfm3)."""
+    """Décharge d'Ollama tout modèle qui n'est plus utilisé par aucune chaîne active (protège toujours le Boss configuré)."""
+    from app.config import get_settings
+    from app.services.resource_manager import get_configured_orchestrator
+    raw = (get_settings().embedding_endpoint or "http://127.0.0.1:11434/v1").strip().rstrip("/")
+    ollama_base = raw[:-3] if raw.endswith("/v1") else raw
+    active_boss = (get_configured_orchestrator() or "").strip().lower()
     async with httpx.AsyncClient(timeout=15.0, verify=False, trust_env=False) as client:
         try:
-            r = await client.get("http://127.0.0.1:11434/api/ps")
+            r = await client.get(f"{ollama_base}/api/ps", timeout=3.0)
             if r.status_code != 200:
                 return
             for m in r.json().get("models", []):
                 name = m.get("name", "")
-                if not name or "lfm3" in name.lower() or name in keep_models:
+                low = name.lower()
+                if not name or name in keep_models:
+                    continue
+                if active_boss and (low == active_boss or low.startswith(f"{active_boss}:") or active_boss.startswith(f"{low}:")):
+                    continue
+                if not active_boss and "lfm3" in low:
                     continue
                 try:
-                    if "embed" in name.lower():
-                        await client.post("http://127.0.0.1:11434/api/embed", json={"model": name, "input": "x", "keep_alive": 0})
+                    if "embed" in low:
+                        await client.post(f"{ollama_base}/api/embed", json={"model": name, "input": "x", "keep_alive": 0})
                     else:
-                        await client.post("http://127.0.0.1:11434/api/generate", json={"model": name, "prompt": "", "keep_alive": 0})
+                        await client.post(f"{ollama_base}/api/generate", json={"model": name, "prompt": "", "keep_alive": 0})
                 except Exception:
                     pass
         except Exception:
