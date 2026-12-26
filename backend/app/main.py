@@ -34,9 +34,11 @@ async def lifespan(_app: FastAPI):
     if preload_model:
         try:
             import httpx
+            ep = (settings.embedding_endpoint or "http://127.0.0.1:11434/v1").strip().rstrip("/")
+            ollama_root = ep[:-3] if ep.endswith("/v1") else ep
             async with httpx.AsyncClient(timeout=15.0, verify=False, trust_env=False) as client:
                 await client.post(
-                    "http://127.0.0.1:11434/api/generate",
+                    f"{ollama_root}/api/generate",
                     json={"model": preload_model, "prompt": "", "keep_alive": -1},
                 )
         except Exception:

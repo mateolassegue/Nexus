@@ -706,7 +706,7 @@ def test_tier_adapted_templates_disk_quota_and_launcher_vram(client):
     res_t1 = resolve_template_for_tier(dev_tpl, "T1")
     res_t6 = resolve_template_for_tier(dev_tpl, "T6")
     assert res_t1["preferred_model"] == "qwen2.5-coder:1.5b"
-    assert res_t6["preferred_model"] == "qwen2.5-coder:14b"
+    assert res_t6["preferred_model"] == "qwen2.5-coder:32b"
     assert res_t6["resolved_agents"][1]["model"] == "deepseek-r1:14b"
     assert "code_gen" in res_t6["resolved_agents"][0]["skills"]
     assert res_t6["embedding_model"] == "bge-m3"
@@ -717,7 +717,7 @@ def test_tier_adapted_templates_disk_quota_and_launcher_vram(client):
     tpls_t6 = client.get("/api/catalog/enterprise-templates?tier=T6")
     assert tpls_t6.status_code == 200, tpls_t6.text
     dev_api = next(t for t in tpls_t6.json() if t["key"] == "dev-code")
-    assert dev_api["preferred_model"] == "qwen2.5-coder:14b"
+    assert dev_api["preferred_model"] == "qwen2.5-coder:32b"
     assert dev_api["tier_id"] == "T6"
 
     # 3. Contrôle strict du quota disque (HTTP 507 si modèle > quota manuel)
@@ -745,6 +745,13 @@ def test_tier_adapted_templates_disk_quota_and_launcher_vram(client):
     assert l4_tier["boss"] == "qwen3.5:9b-q4_K_M"
     assert l4_tier["embed"] == "bge-m3"
     assert l4_tier["max_models"] == 2
+
+    # 6. Vérifie les helpers SSE Open WebUI & détection meta-tasks
+    from app.routers.inbound_api import _is_webui_meta_task, _sse_single_response
+    assert _is_webui_meta_task("### Task:\nGenerate a concise, 3-5 word title") is True
+    assert _is_webui_meta_task("Écris une fonction Python") is False
+    sse_resp = _sse_single_response("Bonjour Nexus", "boss:qwen3.5:9b-q4_K_M->agent-coder@qwen2.5-coder:32b", 10, 5)
+    assert sse_resp.media_type == "text/event-stream"
 
     try:
         os.unlink(_tmp_policy.name)

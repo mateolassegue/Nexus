@@ -68,3 +68,12 @@ Toutes les requêtes passent par le **Boss/Orchestrateur** du palier (`backend/a
 - **2026-12-23 09:46 UTC** — Endurance 100 prompts (`T6`, `P050`) : **50/50 (100.0 %)**, routage Boss **98.0 %**, P50=3.2s
 - **2026-12-23 09:54 UTC** — Endurance 100 prompts (`T6`, `P075`) : **73/75 (97.3 %)**, routage Boss **98.7 %**, P50=3.9s
 - **2026-12-23 10:07 UTC** — Endurance 100 prompts (`T6`, `P100-FINAL`) : **98/100 (98.0 %)**, routage Boss **99.0 %**, P50=9.8s
+
+### 2026-12-26
+- Audit complet démarrage, prise d'espace disque et calibration des agents sur **NVIDIA L4 (22,5 Go VRAM, palier `T6`)** (`83a8016`) :
+  - Nettoyage `frontend/node_modules` et caches pip/npm après build (`256 Mo → 105 Mo`), contrôle strict du quota disque (`HTTP 507`), suppression disque des modèles (`DELETE /api/cluster/models/{name}`).
+  - Calibration dynamique de tous les templates métier + chat Orchestrateur + catalogue UI sur le palier matériel `T1..T10`.
+- **Benchmark complexe 36 défis `T6` (`scripts/run_complex_t6_bench.py`)** avec tests unitaires Python exécutés, RAG multi-documents `bge-m3`, OWASP, Finance/ERP JSON, Juridique/Commercial, Tool Calling et Chaînes Multi-Agents :
+  - Run 1 (`qwen2.5-coder:14b`) : **32/36 (88.9 %)**, routage Boss **36/36 (100.0 %)**, Dev Complexe 4/8.
+  - Upgrade `T6` : passage `agent-coder` sur **`qwen2.5-coder:32b`** (`18,5 Go`, 100 % GPU avec relais VRAM total dans `boss_router.py`), `GET /api/cluster/status` strictement lecture seule affichant tous les modèles chargés en VRAM, télémétrie `TelemetryEvent` sur `/v1/chat/completions`, et streaming SSE OpenAI complet (`stream: true`) + fast-path meta-tasks pour **Open WebUI**.
+  - Run 2 (`qwen2.5-coder:32b`) : **34/36 (94.4 %)**, routage Boss **36/36 (100.0 %)** — RAG **8/8 (100 %)**, Sécurité/DevOps **6/6 (100 %)**, Finance/ERP **5/5 (100 %)**, Juridique/Direction **5/5 (100 %)**, Tool Calling & Chaînes **4/4 (100 %)**, Dev Complexe **6/8 (75 %)**.

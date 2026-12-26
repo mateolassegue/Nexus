@@ -204,40 +204,11 @@ async def cluster_status(
     installed_names = {m.get("name") for m in installed_raw if m.get("name")}
     missing_models = sorted(m for m in assigned_models if m not in installed_names)
 
-    # Le Chef est toujours le même modèle fixe (ne change jamais)
+    # Le Chef est l'Orchestrateur configuré (ou None en clean_start)
     chef_name: Optional[str] = _resolve_chef_model_name(installed_raw)
 
-    # Auto-hygiène VRAM :
-    # 1) Garde l'Orchestrateur (lfm3:1.7b) réellement chargé dans Ollama (cohérence 100 % PC <-> Atelier)
-    # 2) Décharge automatiquement tout modèle qui n'appartient à aucune chaîne active
-    if ollama_online:
-        orphans = [
-            rname
-            for rname in running_map.keys()
-            if rname != chef_name and rname not in assigned_models
-        ]
-        chef_missing = bool(chef_name and chef_name in installed_names and chef_name not in running_map)
-        if orphans or chef_missing:
-            try:
-                async with httpx.AsyncClient(timeout=8.0, verify=False, trust_env=False) as client:
-                    if chef_missing:
-                        try:
-                            await client.post(
-                                f"{ollama_base}/api/generate",
-                                json={"model": chef_name, "prompt": "", "keep_alive": -1},
-                            )
-                        except Exception:
-                            pass
-                    for oname in orphans:
-                        try:
-                            if "embed" in oname.lower():
-                                await client.post(f"{ollama_base}/api/embed", json={"model": oname, "input": "x", "keep_alive": 0})
-                            else:
-                                await client.post(f"{ollama_base}/api/generate", json={"model": oname, "prompt": "", "keep_alive": 0})
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+    # Note : GET /api/cluster/status reste strictement lecture seule (ne jamais tuer un spécialiste
+    # en cours d'inférence API /v1 ni forcer le rechargement du Boss pendant un relais VRAM 24B/32B).
 
     models_out: List[Dict[str, Any]] = []
     for m in installed_raw:
@@ -248,13 +219,22 @@ async def cluster_status(
         caps = m.get("capabilities") or []
         run_info = running_map.get(name)
         is_chef = name == chef_name
-        is_assigned = is_chef or (name in assigned_models)
-        # Seul l'Orchestrateur + les modèles appartenant à une chaîne active apparaissent dans l'Atelier
-        is_active = is_chef or (is_assigned and (run_info is not None))
+        is_loaded = run_info is not None
+        is_assigned = is_chef or (name in assigned_models) or is_loaded
+        # Tout modèle réellement chargé en VRAM (y compris les spécialistes appelés par le Boss via /v1)
+        # apparaît en direct dans l'Atelier, ainsi que le Boss configuré.
+        is_active = is_chef or is_loaded
         size_bytes = (run_info.get("size_vram") or run_info.get("size") if run_info else m.get("size")) or 0
         vram_gb = round(size_bytes / (1024 ** 3), 2)
         ctx_len = (run_info.get("context_length") if run_info else details.get("context_length")) or 0
         meta = _office_zone_and_role(name, caps, is_chef)
+
+        if is_loaded:
+            gpu_lbl = "Actif (VRAM GPU)" if (run_info.get("size_vram") or 0) > 0 else "Actif (RAM)"
+        elif is_chef:
+            gpu_lbl = "Relais VRAM (en veille)"
+        else:
+            gpu_lbl = "En veille (disque)"
 
         models_out.append({
             "id": name,
@@ -269,10 +249,10 @@ async def cluster_status(
             "quant": details.get("quantization_level") or "GGUF",
             "ctx": f"{ctx_len:,} tokens".replace(",", " ") if ctx_len else "—",
             "runner": (run_info.get("runner") if run_info else details.get("runner")) or "ollama",
-            "gpu_label": "Actif (GPU + CPU)" if is_active else "En veille",
+            "gpu_label": gpu_lbl,
             "capabilities": caps,
-            "tps": f"{global_tps:.1f} tok/s" if (is_active and global_tps > 0) else ("Prêt" if is_active else "—"),
-            "latency": f"TTFT ~{recent_events[0].ttft_ms} ms" if (is_active and recent_events) else "—",
+            "tps": f"{global_tps:.1f} tok/s" if (is_loaded and global_tps > 0) else ("Prêt" if is_active else "—"),
+            "latency": f"TTFT ~{recent_events[0].ttft_ms} ms" if (is_loaded and recent_events) else "—",
             "tasks": total_tasks if is_chef else 0,
             "desc": meta["desc"],
             "avatar": meta["avatar"],

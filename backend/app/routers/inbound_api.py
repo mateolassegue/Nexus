@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from app.data.ecosystem_presets import ECOSYSTEM_AGENTS, get_ecosystem_agent, resolve_agent_for_tier
 from app.data.enterprise_library import ENTERPRISE_CHAIN_TEMPLATES, match_enterprise_template
 from app.database import get_db
-from app.models import AgentChain, Connector, InboundApiKey, Tenant, User
+from app.models import AgentChain, Connector, InboundApiKey, TelemetryEvent, Tenant, User
 from app.routers.chef import _bg_activate_chain_models
 from app.security import (
     decrypt_secret,
@@ -425,6 +425,78 @@ _SMALL_TALK_RE = re.compile(
 )
 
 
+def _sse_single_response(
+    content: str,
+    model_id: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+) -> StreamingResponse:
+    """Émet une réponse OpenAI SSE (`text/event-stream`) 100 % compatible Open WebUI / VS Code / Cline."""
+    cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+    created = int(time.time())
+
+    async def _gen():
+        # Découpe propre en morceaux pour un rendu fluide dans Open WebUI tout en gardant les guardrails intacts
+        chunk_size = 48
+        first = True
+        text = content or ""
+        if not text:
+            ev = {
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+            }
+            yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        else:
+            for i in range(0, len(text), chunk_size):
+                piece = text[i:i + chunk_size]
+                delta: Dict[str, Any] = {"content": piece}
+                if first:
+                    delta["role"] = "assistant"
+                    first = False
+                ev = {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        fin = {
+            "id": cid,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_id,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        }
+        yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _is_webui_meta_task(text: str) -> bool:
+    """Détecte les tâches internes Open WebUI (titre de conversation, tags, suggestions de suivi)."""
+    low = (text or "").strip().lower()
+    return (
+        low.startswith("### task:")
+        or "generate a concise" in low
+        or "suggest 3-5 relevant follow-up" in low
+        or "broad tags categorizing the main themes" in low
+    )
+
+
 def _is_small_talk(text: str) -> bool:
     clean = text.strip()
     return len(clean) <= 40 and bool(_SMALL_TALK_RE.match(clean))
@@ -496,8 +568,11 @@ async def openai_chat_completions(
         active_tier_id = res_eval["hardware_tier"]["id"]
 
     boss_decision: Optional[Dict[str, Any]] = None
+    is_meta_task = _is_webui_meta_task(prompt)
     if req_model_low in ("", "nexus", "nexus-auto", "auto", "boss") and not has_tool_results:
-        if _is_small_talk(prompt) and not payload.stream and not has_tools:
+        if is_meta_task:
+            boss_decision = None  # Réponse rapide directe sur le Boss chaud (titre/tags Open WebUI)
+        elif _is_small_talk(prompt) and not payload.stream and not has_tools:
             boss_decision = None  # Géré par Fast-Path Boss plus bas
         else:
             t_names_for_boss = [
@@ -825,7 +900,25 @@ async def openai_chat_completions(
         content = apply_skill_guardrails(content, resolved_ag["skills"], user_input=prompt, label=resolved_ag["name"])
         tok_in = int(data.get("prompt_eval_count") or 0)
         tok_out = int(data.get("eval_count") or max(1, len(content) // 4))
+        eval_ns = int(data.get("eval_duration") or 0)
         latency_ms = int((time.perf_counter() - t0) * 1000)
+        tps = round(tok_out / (eval_ns / 1e9), 1) if eval_ns > 0 else round(tok_out / max(0.05, latency_ms / 1000.0), 1)
+
+        db.add(
+            TelemetryEvent(
+                tenant_id=key_obj.tenant_id,
+                chain_id=None,
+                node_id=eco_agent_direct["key"],
+                event_type="inbound_agent",
+                latency_ms=latency_ms,
+                ttft_ms=latency_ms,
+                tokens_in=tok_in,
+                tokens_out=tok_out,
+                tokens_per_sec=tps,
+                status_code=200,
+            )
+        )
+        db.commit()
 
         log_audit(
             db,
@@ -838,15 +931,24 @@ async def openai_chat_completions(
             latency_ms=latency_ms,
             detail=f"agent={eco_agent_direct['key']}, model={used_model}, tier={tier_id}",
         )
+        model_label_out = (
+            f"boss:{boss_decision['boss_model']}->{eco_agent_direct['key']}@{used_model}"
+            if boss_decision
+            else f"{eco_agent_direct['key']}@{used_model}"
+        )
+        if payload.stream:
+            return _sse_single_response(
+                content=content,
+                model_id=model_label_out,
+                prompt_tokens=tok_in,
+                completion_tokens=tok_out,
+            )
+
         resp_agent_obj: Dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
             "object": "chat.completion",
             "created": int(time.time()),
-            "model": (
-                f"boss:{boss_decision['boss_model']}->{eco_agent_direct['key']}@{used_model}"
-                if boss_decision
-                else f"{eco_agent_direct['key']}@{used_model}"
-            ),
+            "model": model_label_out,
             "choices": [
                 {
                     "index": 0,
@@ -1000,10 +1102,10 @@ async def openai_chat_completions(
             },
         }
 
-    # Enrichit automatiquement avec la mémoire Obsidian / Clients uniquement si score élevé (>= 0.58)
+    # Enrichit automatiquement avec la mémoire Obsidian / Clients (sauf tâches internes Open WebUI titre/tags)
     rag_ctx = ""
     tenant = db.query(Tenant).filter(Tenant.id == key_obj.tenant_id).first()
-    if tenant:
+    if tenant and not is_meta_task:
         try:
             rag_res = await search_tenant_documents(tenant, prompt, top_k=4)
             hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.42]
@@ -1020,9 +1122,11 @@ async def openai_chat_completions(
                 matched_chain = ch
                 break
     if matched_chain is None and boss_decision is not None:
-        if boss_decision.get("target") == "chain" and target_chain is not None and not payload.stream:
+        if boss_decision.get("target") == "chain" and target_chain is not None:
             matched_chain = target_chain
         # Si le Boss a décidé "direct", on laisse matched_chain = None pour réponse directe par le Boss !
+    elif matched_chain is None and is_meta_task:
+        matched_chain = None
     elif matched_chain is None and payload.model:
         req_m = payload.model.strip().lower()
         for ch in chains:
@@ -1055,6 +1159,13 @@ async def openai_chat_completions(
             else matched_chain.id
         )
         ok_status = result.get("run_status") == "completed"
+        if payload.stream:
+            return _sse_single_response(
+                content=content,
+                model_id=used_model,
+                prompt_tokens=max(1, total_tokens // 3),
+                completion_tokens=max(1, total_tokens - (total_tokens // 3)),
+            )
     else:
         # Mode Assistant Nexus direct (multi-tours avec mémoire complète + streaming SSE compatible VS Code)
         sys_prompt = (

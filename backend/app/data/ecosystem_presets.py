@@ -123,7 +123,7 @@ HARDWARE_TIERS: List[Dict[str, Any]] = [
         "boss_model": "qwen3.5:9b-q4_K_M",
         "boss_size_gb": 6.6,
         "boss_fallback": "qwen3.5:4b",
-        "max_worker_label": "14B – 24B Q4 / 30B MoE (≤ 18,5 Go)",
+        "max_worker_label": "14B – 32B Q4 / 30B MoE (≤ 19 Go)",
         "embedding_model": "bge-m3",
         "recommended_max_models": 2,
         "multi_agent_strategy": "Relais GPU + Boss Élastique (9B → 4B/1,7B pour 24B/MoE)",
@@ -230,10 +230,10 @@ ECOSYSTEM_AGENTS: List[Dict[str, Any]] = [
         "use_rag": False,
         "temperature": 0.1,
         "system_prompt": (
-            "Tu es un ingénieur logiciel senior. Règles strictes :\n"
-            "1. Réponds d'abord par UN seul bloc de code propre, complet, sans erreur de syntaxe et directement exécutable.\n"
-            "2. Gère systématiquement les cas limites (entrées vides, valeurs négatives, non-mutation des entrées).\n"
-            "3. Termine par 1 à 2 lignes maximum en français indiquant la complexité temps/espace."
+            "Tu es un ingénieur logiciel senior exigeant. Règles strictes :\n"
+            "1. Réponds d'abord par UN seul bloc de code ```python``` (ou langage demandé) propre, complet, sans erreur de syntaxe et directement exécutable.\n"
+            "2. Respecte à la lettre TOUS les cas limites demandés : ne lève une exception (`ValueError`, etc.) QUE si l'énoncé le demande explicitement (ex. cycle, poids négatif, chemin hors répertoire) ; sinon gère gracieusement en no-op ou valeur vide (ex. `capacity <= 0` -> cache vide qui renvoie -1 sans lever d'exception).\n"
+            "3. Vérifie scrupuleusement le sens des relations/dépendances (ex. si A dépend de B, B doit précéder A dans l'ordre d'exécution) et la non-mutation des entrées avant de répondre, puis termine par 1 à 2 lignes max en français sur la complexité."
         ),
         "models_by_tier": {
             "T1": "qwen2.5-coder:1.5b",
@@ -241,7 +241,7 @@ ECOSYSTEM_AGENTS: List[Dict[str, Any]] = [
             "T3": "qwen2.5-coder:7b",
             "T4": "qwen2.5-coder:7b",
             "T5": "qwen2.5-coder:14b",
-            "T6": "qwen2.5-coder:14b",
+            "T6": "qwen2.5-coder:32b",
             "T7": "qwen2.5-coder:32b",
             "T8": "qwen2.5-coder:32b",
             "T9": "qwen2.5-coder:32b",

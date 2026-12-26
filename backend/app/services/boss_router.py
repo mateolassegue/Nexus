@@ -112,17 +112,38 @@ async def maybe_unload_boss_for_specialist(
     specialist_model: str,
     ollama_root: str = "http://127.0.0.1:11434",
 ) -> bool:
-    """Décharge le Boss si Boss + Spécialiste dépassent la VRAM disponible sur le GPU local."""
-    if not boss_model or not specialist_model or boss_model == specialist_model:
+    """Libère la VRAM (Boss + éventuels embeddings/ouvriers résiduels) si Boss + Spécialiste dépassent la VRAM GPU."""
+    if not specialist_model:
         return False
     gpus = read_nvidia_gpus()
     vram_gb = sum(float(g.get("vram_total_gb") or 0.0) for g in gpus)
     if vram_gb <= 0:
         return False
-    needed = estimate_model_size_gb(boss_model) + estimate_model_size_gb(specialist_model)
-    if needed > vram_gb * 0.88:
-        await unload_ollama_model_quiet(client, boss_model, ollama_root)
-        return True
+    spec_gb = estimate_model_size_gb(specialist_model)
+    boss_gb = estimate_model_size_gb(boss_model) if (boss_model and boss_model != specialist_model) else 0.0
+    if (boss_gb + spec_gb) > vram_gb * 0.85 or spec_gb >= vram_gb * 0.72:
+        unloaded_any = False
+        try:
+            r_ps = await client.get(f"{ollama_root}/api/ps", timeout=3.0)
+            if r_ps.status_code == 200:
+                for m in r_ps.json().get("models", []):
+                    mname = (m.get("name") or "").strip()
+                    if not mname or mname == specialist_model or mname.startswith(f"{specialist_model}:"):
+                        continue
+                    if "embed" in mname.lower():
+                        try:
+                            await client.post(f"{ollama_root}/api/embed", json={"model": mname, "input": "x", "keep_alive": 0}, timeout=8.0)
+                        except Exception:
+                            pass
+                    else:
+                        await unload_ollama_model_quiet(client, mname, ollama_root)
+                    unloaded_any = True
+        except Exception:
+            pass
+        if not unloaded_any and boss_model and boss_model != specialist_model:
+            await unload_ollama_model_quiet(client, boss_model, ollama_root)
+            unloaded_any = True
+        return unloaded_any
     return False
 
 

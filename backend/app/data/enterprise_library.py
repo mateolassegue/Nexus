@@ -16,6 +16,7 @@ MODEL_LIBRARY: List[Dict[str, Any]] = [
     {"id": "qwen3.5:4b", "role": "Assistant polyvalent", "vram_gb": 3.3, "mac32_ok": True, "specialty": "FR naturel, RAG, rédaction, JSON"},
     {"id": "qwen3.5:9b-q4_K_M", "role": "Raisonnement & Synthèse", "vram_gb": 6.6, "mac32_ok": True, "specialty": "contrats, appels d'offres, audit"},
     {"id": "qwen2.5-coder:14b", "role": "Développement avancé", "vram_gb": 9.5, "mac32_ok": True, "specialty": "architecture, refactoring, firmware"},
+    {"id": "qwen2.5-coder:32b", "role": "Développement senior (32B)", "vram_gb": 18.5, "mac32_ok": True, "specialty": "algorithmes complexes, architecture, audit"},
     {"id": "qwen3:30b-a3b", "role": "MoE 30B (3B actifs)", "vram_gb": 18.5, "mac32_ok": True, "specialty": "multi-agents partagés Prefix Caching"},
     {"id": "mistral-small:24b", "role": "Français & Juridique", "vram_gb": 15.0, "mac32_ok": True, "specialty": "rédaction FR pro, conformité RGPD"},
     {"id": "deepseek-r1:14b", "role": "Audit critique & Logique", "vram_gb": 9.5, "mac32_ok": True, "specialty": "relecture croisée, vérif mathématiques"},
