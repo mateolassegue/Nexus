@@ -71,17 +71,17 @@ from app.services.ws_manager import ws_manager
 
 
 def _extract_client_system_context(normalized_msgs: List[Dict[str, str]]) -> str:
-    """Conserve le contexte `role: system` envoyé par Open WebUI (mémoires, profil, <context>)."""
+    """Conserve le contexte `role: system` / `developer` envoyé par Open WebUI ou VS Code."""
     parts = [
         m["content"].strip()
         for m in normalized_msgs
-        if m.get("role") == "system" and (m.get("content") or "").strip()
+        if m.get("role") in ("system", "developer") and (m.get("content") or "").strip()
     ]
     if not parts:
         return ""
     joined = "\n\n".join(parts)
-    if len(joined) > 2500:
-        joined = joined[:2500]
+    if len(joined) > 4000:
+        joined = joined[:4000]
     return f"\n\nContexte système transmis par le client :\n{joined}"
 
 
@@ -209,6 +209,17 @@ class ChatCompletionRequest(BaseModel):
     nexus_routed_agent: Optional[str] = None
 
 
+class TextCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    model: Optional[str] = None
+    prompt: Union[str, List[str]] = ""
+    suffix: Optional[str] = None
+    max_tokens: Optional[int] = 128
+    temperature: Optional[float] = 0.0
+    stream: Optional[bool] = False
+    stop: Optional[Union[str, List[str]]] = None
+
+
 class EmbeddingRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     model: Optional[str] = None
@@ -225,21 +236,30 @@ def _extract_text_content(content: Union[str, List[Any], None]) -> str:
         for item in content:
             if isinstance(item, str):
                 parts.append(item)
-            elif isinstance(item, dict) and item.get("type") == "text":
+            elif isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
                 parts.append(str(item.get("text") or ""))
         return "\n".join(p for p in parts if p)
     return str(content)
 
 
-def _authenticate_inbound_key(authorization: Optional[str], db: Session) -> InboundApiKey:
-    if not authorization or not authorization.lower().startswith("bearer "):
+def _authenticate_inbound_key(
+    authorization: Optional[str],
+    db: Session,
+    x_api_key: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> InboundApiKey:
+    raw_key = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        raw_key = authorization[7:].strip()
+    elif x_api_key and x_api_key.strip():
+        raw_key = x_api_key.strip()
+    elif api_key and api_key.strip():
+        raw_key = api_key.strip()
+    if not raw_key:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="En-tête Authorization: Bearer nx_live_... requis.",
+            detail="En-tête Authorization: Bearer nx_live_... (ou x-api-key) requis.",
         )
-    raw_key = authorization[7:].strip()
-    if not raw_key:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Clé API vide.")
 
     key_hash = _hash_key(raw_key)
     key_obj = (
@@ -366,9 +386,11 @@ def revoke_inbound_key(
 @router.get("/v1/models", summary="Lister les chaînes Nexus disponibles (format OpenAI)")
 def openai_list_models(
     authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+    api_key: Optional[str] = Header(default=None, alias="api-key"),
     db: Session = Depends(get_db),
 ):
-    key_obj = _authenticate_inbound_key(authorization, db)
+    key_obj = _authenticate_inbound_key(authorization, db, x_api_key=x_api_key, api_key=api_key)
     chains = (
         db.query(AgentChain)
         .filter(AgentChain.tenant_id == key_obj.tenant_id)
@@ -389,7 +411,10 @@ def openai_list_models(
             "object": "model",
             "created": now,
             "owned_by": "nexus",
-            "name": f"Nexus Assistant (Auto {tier_id} + RAG)",
+            "name": f"Nexus Assistant (Auto {tier_id} + RAG + VS Code Tools)",
+            "context_length": 32768,
+            "max_output_tokens": 4096,
+            "capabilities": {"tool_calling": True, "streaming": True, "fim": True},
             "status": "operational",
         },
         {
@@ -398,6 +423,8 @@ def openai_list_models(
             "created": now,
             "owned_by": "ollama",
             "name": f"{boss_id} (Boss {tier_id})",
+            "context_length": 32768,
+            "capabilities": {"tool_calling": True, "streaming": True},
             "status": "operational",
         },
     ]
@@ -443,14 +470,100 @@ def openai_list_models(
 def openai_get_model(
     model_id: str,
     authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+    api_key: Optional[str] = Header(default=None, alias="api-key"),
     db: Session = Depends(get_db),
 ):
-    _authenticate_inbound_key(authorization, db)
+    _authenticate_inbound_key(authorization, db, x_api_key=x_api_key, api_key=api_key)
     return {
         "id": model_id,
         "object": "model",
         "created": int(time.time()),
         "owned_by": "nexus",
+        "context_length": 32768,
+        "capabilities": {"tool_calling": True, "streaming": True},
+    }
+
+
+@router.post("/v1/completions", summary="Complétion de code / FIM OpenAI (Continue.dev / VS Code Tab Autocomplete)")
+async def openai_text_completions(
+    payload: TextCompletionRequest,
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+    api_key: Optional[str] = Header(default=None, alias="api-key"),
+    db: Session = Depends(get_db),
+):
+    _authenticate_inbound_key(authorization, db, x_api_key=x_api_key, api_key=api_key)
+    prompt_str = "\n".join(payload.prompt) if isinstance(payload.prompt, list) else str(payload.prompt or "")
+    res_eval = evaluate_resources(db, read_nvidia_gpus(), read_system_ram(), [], [])
+    tier_id = res_eval["hardware_tier"]["id"]
+    coder_ag = get_ecosystem_agent("agent-coder")
+    default_coder = (
+        resolve_agent_for_tier(coder_ag, tier_id)["recommended_model"]
+        if coder_ag
+        else (get_configured_orchestrator() or "qwen2.5-coder:7b")
+    )
+    req_m = (payload.model or "").strip()
+    used_model = req_m if (req_m and ":" in req_m) else default_coder
+
+    async with httpx.AsyncClient(timeout=60.0, verify=False, trust_env=False) as client:
+        avail = await get_installed_models_cached(client)
+        if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
+            boss = get_configured_orchestrator()
+            used_model = boss if (boss and boss in avail) else avail[0]
+
+        gen_req: Dict[str, Any] = {
+            "model": used_model,
+            "prompt": prompt_str,
+            "stream": False,
+            "options": {
+                "temperature": payload.temperature if payload.temperature is not None else 0.0,
+                "num_predict": min(int(payload.max_tokens or 128), 512),
+            },
+        }
+        if payload.suffix:
+            gen_req["suffix"] = payload.suffix
+        if payload.stop:
+            gen_req["options"]["stop"] = [payload.stop] if isinstance(payload.stop, str) else list(payload.stop)
+
+        boss_ref = (get_configured_orchestrator() or "").strip()
+        async with vram_coordinator.acquire(used_model, boss_ref):
+            r = await client.post("http://127.0.0.1:11434/api/generate", json=gen_req)
+        if r.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"Ollama completion HTTP {r.status_code}")
+        data = r.json()
+
+    text = str(data.get("response") or "")
+    tok_in = int(data.get("prompt_eval_count") or max(1, len(prompt_str) // 4))
+    tok_out = int(data.get("eval_count") or max(1, len(text) // 4))
+    cid = f"cmpl-{uuid.uuid4().hex[:16]}"
+    created = int(time.time())
+
+    if payload.stream:
+        async def _cmpl_sse():
+            chunk = {
+                "id": cid,
+                "object": "text_completion",
+                "created": created,
+                "model": used_model,
+                "choices": [{"index": 0, "text": text, "logprobs": None, "finish_reason": "stop"}],
+            }
+            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            _cmpl_sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    return {
+        "id": cid,
+        "object": "text_completion",
+        "created": created,
+        "model": used_model,
+        "choices": [{"index": 0, "text": text, "logprobs": None, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": tok_in, "completion_tokens": tok_out, "total_tokens": tok_in + tok_out},
     }
 
 
@@ -458,9 +571,11 @@ def openai_get_model(
 async def openai_embeddings(
     payload: EmbeddingRequest,
     authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+    api_key: Optional[str] = Header(default=None, alias="api-key"),
     db: Session = Depends(get_db),
 ):
-    _authenticate_inbound_key(authorization, db)
+    _authenticate_inbound_key(authorization, db, x_api_key=x_api_key, api_key=api_key)
     mdl = payload.model or "nomic-embed-text:latest"
     async with httpx.AsyncClient(timeout=45.0, verify=False, trust_env=False) as client:
         r = await client.post(
@@ -1665,9 +1780,11 @@ def _live_orchestrated_sse_response(
 async def openai_chat_completions(
     payload: ChatCompletionRequest,
     authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+    api_key: Optional[str] = Header(default=None, alias="api-key"),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    key_obj = _authenticate_inbound_key(authorization, db)
+    key_obj = _authenticate_inbound_key(authorization, db, x_api_key=x_api_key, api_key=api_key)
     t0 = time.perf_counter()
 
     # Extrait les messages complets (y compris `tool_calls` et `role: "tool"` pour VS Code / Cline / n8n)
@@ -1838,71 +1955,58 @@ async def openai_chat_completions(
                     "num_predict": eff_max_tokens,
                 },
             }
-            # Garde-fou anti-boucle infinie d'appels d'outils (au bout de 4 tours `role: tool`, force une réponse texte)
-            if tool_turns < 4:
+            # Garde-fou anti-boucle infinie d'appels d'outils (jusqu'à 24 tours pour VS Code / Cline / Roo / Copilot)
+            if tool_turns < 24 and payload.tool_choice != "none":
                 ollama_req["tools"] = payload.tools
 
-            async with vram_coordinator.acquire(used_model, boss_ref_m1):
-                r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+            if sync_live_tid:
+                m1_live: List[Dict[str, Any]] = []
+                if boss_decision:
+                    m1_live.append(
+                        make_trace_step(
+                            index=0,
+                            node_id="boss-router",
+                            label="Boss Orchestrateur",
+                            role="boss",
+                            model=str(boss_decision.get("boss_model") or ""),
+                            latency_ms=int(boss_decision.get("routing_ms") or 0),
+                            status="ok",
+                            input_message=prompt,
+                            output_message=f"Délégation outils VS Code → {routed_agent_key or used_model}",
+                            handoff_label="→ Outils IDE",
+                        )
+                    )
+                m1_live.append(
+                    make_trace_step(
+                        index=len(m1_live),
+                        node_id=routed_agent_key or "tool-agent",
+                        label=f"Agent Outils ({routed_agent_key or used_model})",
+                        role="tool",
+                        model=used_model,
+                        status="running",
+                        input_message=prompt,
+                        output_message=f"Exécution outil / code via {used_model}...",
+                        handoff_label="En cours...",
+                    )
+                )
+                update_live_trace(
+                    sync_live_tid,
+                    chain_id=routed_agent_key or "tool_calling",
+                    chain_name=f"VS Code Tools → {routed_agent_key or used_model}",
+                    route_type="tool_calling",
+                    steps=m1_live,
+                )
+
+            try:
+                async with vram_coordinator.acquire(used_model, boss_ref_m1):
+                    r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+            except Exception as exc:
+                abort_live_trace(sync_live_tid)
+                raise HTTPException(status_code=503, detail=f"Erreur Ollama tool-call ({type(exc).__name__}).")
             if r.status_code != 200:
+                abort_live_trace(sync_live_tid)
                 raise HTTPException(status_code=502, detail=f"Ollama tool-call HTTP {r.status_code}: {r.text[:160]}")
             data = r.json()
-
-            if payload.stream:
-                # Streaming SSE OpenAI-compatible (émet content ou tool_calls deltas puis [DONE])
-                msg_obj = data.get("message") or {}
-                tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
-                reply_txt = (msg_obj.get("content") or "").strip()
-                cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
-                created = int(time.time())
-
-                async def _tool_sse():
-                    if tool_calls:
-                        delta_tcs = [
-                            {
-                                "index": i,
-                                "id": tc["id"],
-                                "type": "function",
-                                "function": tc["function"],
-                            }
-                            for i, tc in enumerate(tool_calls)
-                        ]
-                        chunk = {
-                            "id": cid,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": used_model,
-                            "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": delta_tcs}, "finish_reason": None}],
-                        }
-                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-                        fin = {
-                            "id": cid,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": used_model,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                        }
-                        yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
-                    else:
-                        chunk = {
-                            "id": cid,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": used_model,
-                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply_txt}, "finish_reason": None}],
-                        }
-                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-                        fin = {
-                            "id": cid,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": used_model,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        }
-                        yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
-                    yield "data: [DONE]\n\n"
-
-                return StreamingResponse(_tool_sse(), media_type="text/event-stream")
 
         msg_obj = data.get("message") or {}
         tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
@@ -1924,7 +2028,7 @@ async def openai_chat_completions(
             key_obj.tenant_id,
             status_code=200,
             latency_ms=latency_ms,
-            detail=f"tools={len(tool_names)}, calls={len(tool_calls)}",
+            detail=f"tools={len(tool_names)}, calls={len(tool_calls)}, stream={bool(payload.stream)}",
         )
         tool_steps: List[Dict[str, Any]] = []
         ti = 0
@@ -1967,12 +2071,76 @@ async def openai_chat_completions(
             final_output=tool_out_txt,
             steps=tool_steps,
             chain_id=routed_agent_key or "tool_calling",
-            chain_name=f"Tool Calling → {routed_agent_key or used_model}",
+            chain_name=f"VS Code Tools → {routed_agent_key or used_model}",
             route_type="tool_calling",
             status="completed",
             total_latency_ms=latency_ms,
             total_tokens=tok_in + tok_out,
         )
+
+        if payload.stream:
+            # Streaming SSE OpenAI-compatible (VS Code Cline / Roo Code / Continue / Copilot BYOK)
+            cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+            created = int(time.time())
+            usage_obj = {
+                "prompt_tokens": tok_in,
+                "completion_tokens": tok_out,
+                "total_tokens": tok_in + tok_out,
+            }
+
+            async def _tool_sse():
+                if tool_calls:
+                    delta_tcs = [
+                        {
+                            "index": i,
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": tc["function"],
+                        }
+                        for i, tc in enumerate(tool_calls)
+                    ]
+                    chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": used_model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": None, "tool_calls": delta_tcs}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    fin = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": used_model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                        "usage": usage_obj,
+                    }
+                    yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
+                else:
+                    chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": used_model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply_txt}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    fin = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": used_model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": usage_obj,
+                    }
+                    yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                _tool_sse(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
         resp_tool_obj: Dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
             "object": "chat.completion",
@@ -2597,51 +2765,103 @@ async def openai_chat_completions(
             created = int(time.time())
 
             async def _stream_sse():
-                async with vram_coordinator.acquire(used_model, boss_ref_m3):
-                    async with httpx.AsyncClient(timeout=120.0, verify=False, trust_env=False) as client:
-                        async with client.stream(
-                            "POST",
-                            "http://127.0.0.1:11434/api/chat",
-                            json={
-                                "model": used_model,
-                                "messages": ollama_messages,
-                                "stream": True,
-                                "think": False,
-                                "options": {
-                                    "temperature": payload.temperature if payload.temperature is not None else 0.2,
-                                    "num_predict": eff_max_tokens,
+                collected: List[str] = []
+                s_tok_in = 0
+                s_tok_out = 0
+                finished_ok = False
+                try:
+                    async with vram_coordinator.acquire(used_model, boss_ref_m3):
+                        async with httpx.AsyncClient(timeout=120.0, verify=False, trust_env=False) as client:
+                            async with client.stream(
+                                "POST",
+                                "http://127.0.0.1:11434/api/chat",
+                                json={
+                                    "model": used_model,
+                                    "messages": ollama_messages,
+                                    "stream": True,
+                                    "think": False,
+                                    "options": {
+                                        "temperature": payload.temperature if payload.temperature is not None else 0.2,
+                                        "num_predict": eff_max_tokens,
+                                    },
                                 },
-                            },
-                        ) as resp:
-                            async for line in resp.aiter_lines():
-                                if not line:
-                                    continue
-                                try:
-                                    ev = json.loads(line)
-                                except Exception:
-                                    continue
-                                tok_txt = (ev.get("message") or {}).get("content") or ""
-                                done = bool(ev.get("done"))
-                                if tok_txt:
-                                    chunk = {
-                                        "id": cid,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": used_model,
-                                        "choices": [{"index": 0, "delta": {"content": tok_txt}, "finish_reason": None}],
-                                    }
-                                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-                                if done:
-                                    fin = {
-                                        "id": cid,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": used_model,
-                                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                                    }
-                                    yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
-                                    yield "data: [DONE]\n\n"
-            return StreamingResponse(_stream_sse(), media_type="text/event-stream")
+                            ) as resp:
+                                async for line in resp.aiter_lines():
+                                    if not line:
+                                        continue
+                                    try:
+                                        ev = json.loads(line)
+                                    except Exception:
+                                        continue
+                                    tok_txt = (ev.get("message") or {}).get("content") or ""
+                                    done = bool(ev.get("done"))
+                                    if tok_txt:
+                                        collected.append(tok_txt)
+                                        chunk = {
+                                            "id": cid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": used_model,
+                                            "choices": [{"index": 0, "delta": {"content": tok_txt}, "finish_reason": None}],
+                                        }
+                                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                                    if done:
+                                        s_tok_in = int(ev.get("prompt_eval_count") or 0)
+                                        s_tok_out = int(ev.get("eval_count") or 0)
+                                        fin = {
+                                            "id": cid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": used_model,
+                                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                            "usage": {
+                                                "prompt_tokens": s_tok_in,
+                                                "completion_tokens": s_tok_out,
+                                                "total_tokens": s_tok_in + s_tok_out,
+                                            },
+                                        }
+                                        yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
+                                        yield "data: [DONE]\n\n"
+                                        finished_ok = True
+                    if sync_live_tid and not is_meta_task:
+                        full_s = "".join(collected)
+                        s_ms = int((time.perf_counter() - t0) * 1000)
+                        with SessionLocal() as sdb:
+                            finish_live_trace(
+                                sdb,
+                                sync_live_tid,
+                                final_output=full_s,
+                                steps=[
+                                    make_trace_step(
+                                        index=0,
+                                        node_id="boss-direct",
+                                        label="Réponse Directe Nexus",
+                                        role="agent",
+                                        model=used_model,
+                                        latency_ms=s_ms,
+                                        tokens_in=s_tok_in,
+                                        tokens_out=s_tok_out,
+                                        input_message=prompt,
+                                        output_message=full_s,
+                                        handoff_label="Réponse finale",
+                                    )
+                                ],
+                                chain_id="direct",
+                                chain_name=f"Boss Direct ({used_model})",
+                                route_type="boss_direct",
+                                status="completed" if finished_ok else "failed",
+                                total_latency_ms=s_ms,
+                                total_tokens=s_tok_in + s_tok_out,
+                            )
+                finally:
+                    if sync_live_tid and not finished_ok:
+                        abort_live_trace(sync_live_tid)
+
+            return StreamingResponse(
+                _stream_sse(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
         content = ""
         total_tokens = 0

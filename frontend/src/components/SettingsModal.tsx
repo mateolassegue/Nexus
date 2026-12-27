@@ -1298,8 +1298,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
 
                         <div className="text-[10px] text-on-surface-variant">
-                          Compatible <strong>Open WebUI</strong>, <strong>VS Code / Continue / Cline</strong>, <strong>n8n</strong> et tout client OpenAI : utilisez l&apos;URL <code className="font-mono">/v1</code> ci-dessus, le modèle <code className="font-mono font-semibold text-on-surface">nexus</code> et votre clé <code className="font-mono">nx_live_...</code>.
+                          Compatible <strong>Open WebUI</strong>, <strong>VS Code (Continue, Cline, Roo Code, Copilot BYOK)</strong>, <strong>n8n</strong> et tout client OpenAI : utilisez l&apos;URL <code className="font-mono">/v1</code> ci-dessus, le modèle <code className="font-mono font-semibold text-on-surface">nexus</code> et votre clé <code className="font-mono">nx_live_...</code>.
                         </div>
+
+                        {/* Config prête à copier pour VS Code (Continue.dev / Cline / Roo Code / Copilot BYOK) */}
+                        {(() => {
+                          const bestApiUrl = publicApiUrl || lanApiUrl;
+                          const keyPlaceholder = apiTestKey.trim() || 'nx_live_VOTRE_CLE';
+                          const continueYaml = `name: Nexus Local\nversion: 1.0.0\nschema: v1\nmodels:\n  - name: Nexus (Chat & Agents)\n    provider: openai\n    model: nexus\n    apiBase: ${bestApiUrl}\n    apiKey: ${keyPlaceholder}\n    roles:\n      - chat\n      - edit\n      - apply\n  - name: Nexus Autocomplete\n    provider: openai\n    model: nexus\n    apiBase: ${bestApiUrl}\n    apiKey: ${keyPlaceholder}\n    roles:\n      - autocomplete`;
+                          return (
+                            <div className="rounded-md border border-outline-variant/70 bg-surface-container-lowest p-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] font-semibold text-on-surface">
+                                  Intégration VS Code (Continue.dev · Cline · Roo Code · Copilot BYOK)
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => copyText('vscode-continue-yaml', continueYaml)}
+                                  className="inline-flex items-center gap-1 rounded border border-primary/40 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary/20"
+                                >
+                                  {copiedId === 'vscode-continue-yaml' ? (
+                                    <Check className="h-3 w-3 text-success" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                  Copier config Continue (.yaml)
+                                </button>
+                              </div>
+                              <div className="grid gap-1.5 text-[10px] text-on-surface-variant sm:grid-cols-3">
+                                <div className="rounded bg-surface-container-low px-2 py-1">
+                                  <span className="font-semibold text-on-surface">Provider :</span> OpenAI Compatible
+                                </div>
+                                <div className="rounded bg-surface-container-low px-2 py-1 truncate" title={bestApiUrl}>
+                                  <span className="font-semibold text-on-surface">Base URL :</span>{' '}
+                                  <code className="font-mono">{bestApiUrl}</code>
+                                </div>
+                                <div className="rounded bg-surface-container-low px-2 py-1">
+                                  <span className="font-semibold text-on-surface">Model ID :</span>{' '}
+                                  <code className="font-mono font-semibold text-primary">nexus</code>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
                     );
                   })()}

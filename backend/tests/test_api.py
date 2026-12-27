@@ -1193,6 +1193,51 @@ def test_live_in_progress_prompt_trace_visible_and_transitions_to_completed(clie
     assert matches[0]["steps"][1]["status"] == "ok"
 
 
+def test_vscode_compatibility_cors_headers_developer_role_and_completions(client):
+    from app.services.skill_guardrails import normalize_ollama_messages_for_tools
+
+    # 1. Normalisation `role: developer` + blocs `input_text` (VS Code Copilot BYOK / OpenAI SDK v4+)
+    norm = normalize_ollama_messages_for_tools([
+        {"role": "developer", "content": [{"type": "input_text", "text": "Tu es un assistant VS Code."}]},
+        {"role": "user", "content": "Lis main.py"},
+    ])
+    assert norm[0]["role"] == "system"
+    assert norm[0]["content"] == "Tu es un assistant VS Code."
+
+    # 2. CORS preflight depuis un webview VS Code (Continue / Cline / Roo Code)
+    opt = client.options(
+        "/v1/chat/completions",
+        headers={
+            "Origin": "vscode-webview://continue-dev-123",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type,x-api-key",
+        },
+    )
+    assert opt.status_code == 200
+    assert opt.headers.get("access-control-allow-origin") == "vscode-webview://continue-dev-123"
+
+    # 3. Authentification via x-api-key + capacités VS Code dans /v1/models + /v1/completions dans OpenAPI
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+    k_resp = client.post("/api/inbound-keys", json={"label": "VS Code Test"})
+    assert k_resp.status_code == 201, k_resp.text
+    raw_key = k_resp.json()["api_key"]
+    key_id = k_resp.json()["id"]
+    try:
+        m_resp = client.get("/v1/models", headers={"x-api-key": raw_key})
+        assert m_resp.status_code == 200, m_resp.text
+        nexus_entry = next(m for m in m_resp.json()["data"] if m["id"] == "nexus")
+        assert nexus_entry["capabilities"]["tool_calling"] is True
+        assert nexus_entry["capabilities"]["streaming"] is True
+        assert nexus_entry["capabilities"]["fim"] is True
+
+        spec_paths = client.get("/openapi.json").json()["paths"]
+        assert "/v1/completions" in spec_paths
+        assert "/v1/chat/completions" in spec_paths
+    finally:
+        client.delete(f"/api/inbound-keys/{key_id}")
+
+
+
 
 
 

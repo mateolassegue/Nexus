@@ -192,17 +192,19 @@ def apply_skill_guardrails(
 
 
 def normalize_ollama_messages_for_tools(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Convertit des messages OpenAI (y compris `tool_calls` et `role: tool`) pour Ollama `/api/chat`."""
+    """Convertit des messages OpenAI (y compris `developer`, `tool_calls` et `role: tool`) pour Ollama `/api/chat`."""
     out: List[Dict[str, Any]] = []
     for m in messages:
         role = m.get("role", "user")
+        if role == "developer":
+            role = "system"
         content = m.get("content")
         if isinstance(content, list):
             parts = []
             for item in content:
                 if isinstance(item, str):
                     parts.append(item)
-                elif isinstance(item, dict) and item.get("type") == "text":
+                elif isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
                     parts.append(str(item.get("text") or ""))
             content_str = "\n".join(p for p in parts if p)
         else:
