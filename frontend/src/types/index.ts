@@ -342,6 +342,12 @@ export interface ClusterNetworkInfo {
   active_port: number;
   access_url: string;
   local_url: string;
+  public_url?: string | null;
+  public_tunnel_active?: boolean;
+  public_tunnel_managed?: boolean;
+  api_url_lan?: string;
+  api_url_local?: string;
+  api_url_public?: string | null;
   port_candidates: number[];
   port_fallback_used: boolean;
 }

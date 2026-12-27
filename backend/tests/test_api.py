@@ -1085,4 +1085,23 @@ def test_model_pulls_progress_exposed_in_cluster_status(client):
         register_pull_state_for_test("qwen3.5:9b-q4_K_M", remove=True)
 
 
+def test_public_tunnel_and_api_urls_in_network_info(client, monkeypatch):
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+    monkeypatch.setenv("NEXUS_PUBLIC_URL", "https://demo-nexus.trycloudflare.com")
+    r_tun = client.get("/api/cluster/tunnel")
+    assert r_tun.status_code == 200
+    td = r_tun.json()
+    assert td["active"] is True
+    assert td["public_url"] == "https://demo-nexus.trycloudflare.com"
+    assert td["api_base_url"] == "https://demo-nexus.trycloudflare.com/v1"
+
+    r_res = client.get("/api/cluster/resources")
+    assert r_res.status_code == 200
+    net = r_res.json()["network"]
+    assert net["api_url_public"] == "https://demo-nexus.trycloudflare.com/v1"
+    assert net["api_url_lan"].endswith("/v1")
+    assert net["api_url_local"].endswith("/v1")
+
+
+
 

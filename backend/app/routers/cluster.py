@@ -37,6 +37,11 @@ from app.services.resource_manager import (
 )
 from app.services.vault_service import count_all_vault_files
 from app.services.model_pulls import list_model_pulls, pull_ollama_model_tracked
+from app.services.public_tunnel import (
+    get_public_tunnel_status,
+    start_public_tunnel,
+    stop_public_tunnel,
+)
 
 router = APIRouter(prefix="/api/cluster", tags=["Cluster GPU & Ollama"])
 settings = get_settings()
@@ -868,6 +873,44 @@ async def unload_idle_models(
 @router.get("/models/pulls", summary="Progression temps réel des installations de modèles Ollama")
 def get_model_pulls(user: User = Depends(get_current_user)):
     return {"pulls": list_model_pulls()}
+
+
+@router.get("/tunnel", summary="Statut du tunnel HTTPS public (accès distant / Google Colab / hors LAN)")
+def get_tunnel_status(user: User = Depends(get_current_user)):
+    return get_public_tunnel_status()
+
+
+@router.post("/tunnel/start", summary="Activer un tunnel HTTPS public (Cloudflare) vers Nexus")
+def activate_tunnel(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    port = int(os.environ.get("NEXUS_ACTIVE_PORT") or settings.active_port or 8000)
+    res = start_public_tunnel(port=port)
+    if not res.get("active"):
+        raise HTTPException(status_code=503, detail=res.get("error") or "Impossible de démarrer le tunnel HTTPS.")
+    log_audit(
+        db,
+        user.email,
+        "PUBLIC_TUNNEL_STARTED",
+        "cluster",
+        "tunnel",
+        user.tenant_id,
+        detail=f"Tunnel HTTPS actif : {res.get('public_url')}",
+    )
+    return res
+
+
+@router.post("/tunnel/stop", summary="Arrêter le tunnel HTTPS public géré par Nexus")
+def deactivate_tunnel(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    res = stop_public_tunnel()
+    log_audit(
+        db,
+        user.email,
+        "PUBLIC_TUNNEL_STOPPED",
+        "cluster",
+        "tunnel",
+        user.tenant_id,
+        detail="Tunnel HTTPS arrêté",
+    )
+    return res
 
 
 @router.post("/models/pull", summary="Installer un modèle manquant dans Ollama (avec contrôle du quota disque)")

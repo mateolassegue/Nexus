@@ -327,31 +327,31 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                 }}
               >
                 <div className="overflow-x-auto pb-1">
-                  <div className="mx-auto flex w-max items-center justify-center gap-1.5">
+                  <div className="mx-auto flex w-max items-center justify-center gap-1">
                     {/* Nœud Départ : Prompt */}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPopup({
-                        fromLabel: `Utilisateur (${tr.actor_email})`,
-                        toLabel: steps[0]?.label || 'Nexus',
-                        toModel: steps[0]?.model,
-                        handoffLabel: 'Prompt initial',
-                        primaryTitle: 'Prompt envoyé par l’utilisateur',
-                        primaryMessage: tr.prompt_text || '—',
-                      })
-                    }
-                    title="Cliquer pour lire le prompt complet"
-                    className="flex w-[104px] shrink-0 flex-col items-center rounded-xl border border-primary/40 bg-surface-container-lowest/95 p-2.5 text-center shadow-sm transition hover:border-primary hover:shadow"
-                  >
-                    <div className="flex h-7 w-7 items-center justify-center rounded-full bg-primary/15 text-primary">
-                      <User className="h-3.5 w-3.5" />
-                    </div>
-                    <div className="mt-1 text-[10px] font-bold text-on-surface">Prompt</div>
-                    <div className="font-mono text-[9px] text-on-surface-variant">
-                      {tr.prompt_text.length} car.
-                    </div>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPopup({
+                          fromLabel: `Utilisateur (${tr.actor_email})`,
+                          toLabel: steps[0]?.label || 'Nexus',
+                          toModel: steps[0]?.model,
+                          handoffLabel: 'Prompt initial',
+                          primaryTitle: 'Prompt envoyé par l’utilisateur',
+                          primaryMessage: tr.prompt_text || '—',
+                        })
+                      }
+                      title="Cliquer pour lire le prompt complet"
+                      className="flex w-[80px] shrink-0 flex-col items-center rounded-lg border border-primary/40 bg-surface-container-lowest/95 p-2 text-center shadow-sm transition hover:border-primary hover:shadow"
+                    >
+                      <div className="flex h-6 w-6 items-center justify-center rounded-full bg-primary/15 text-primary">
+                        <User className="h-3 w-3" />
+                      </div>
+                      <div className="mt-1 text-[10px] font-bold text-on-surface">Prompt</div>
+                      <div className="font-mono text-[9px] text-on-surface-variant">
+                        {tr.prompt_text.length} car.
+                      </div>
+                    </button>
 
                   {steps.map((st, idx) => {
                     const style = getRoleStyle(st.role);
@@ -422,15 +422,15 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                           type="button"
                           onClick={openIncomingConnection}
                           title={`Cliquer pour voir le message transmis vers ${st.label}`}
-                          className="group flex shrink-0 flex-col items-center gap-1 px-0.5"
+                          className="group flex shrink-0 flex-col items-center gap-0.5 px-0.5"
                         >
-                          <span className="inline-flex max-w-[116px] items-center gap-1 truncate rounded-full border border-primary/40 bg-surface-container-lowest px-2 py-0.5 text-[9px] font-semibold text-primary shadow-sm transition group-hover:bg-primary group-hover:text-on-primary">
+                          <span className="inline-flex max-w-[82px] items-center gap-1 truncate rounded-full border border-primary/40 bg-surface-container-lowest px-1.5 py-0.5 text-[9px] font-semibold text-primary shadow-sm transition group-hover:bg-primary group-hover:text-on-primary">
                             <MessageSquare className="h-2.5 w-2.5 shrink-0" />
                             <span className="truncate">{connLabel}</span>
                           </span>
                           <div className="flex items-center">
-                            <div className="h-0.5 w-7 rounded-full bg-primary/50 transition group-hover:bg-primary" />
-                            <ArrowRight className="-ml-1 h-3.5 w-3.5 text-primary/70 transition group-hover:text-primary" />
+                            <div className="h-0.5 w-4 rounded-full bg-primary/50 transition group-hover:bg-primary" />
+                            <ArrowRight className="-ml-1 h-3 w-3 text-primary/70 transition group-hover:text-primary" />
                           </div>
                         </button>
 
@@ -439,41 +439,41 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                           type="button"
                           onClick={openStepDetails}
                           title={`Cliquer pour voir l'entrée et la sortie de ${st.label}`}
-                          className={`flex w-[192px] shrink-0 flex-col rounded-xl border ${style.border} bg-surface-container-lowest/95 p-2.5 text-left shadow-sm transition hover:ring-2 hover:ring-primary/40`}
+                          className={`flex w-[150px] shrink-0 flex-col rounded-lg border ${style.border} bg-surface-container-lowest/95 p-2 text-left shadow-sm transition hover:ring-2 hover:ring-primary/40`}
                         >
-                          <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center justify-between gap-1">
                             <span
-                              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold ${style.badge}`}
+                              className={`inline-flex items-center gap-1 rounded border px-1 py-0.5 text-[8.5px] font-semibold ${style.badge}`}
                             >
                               <RoleIcon className="h-2.5 w-2.5" />
                               {style.label}
                             </span>
                             <span
-                              className={`h-2 w-2 rounded-full ${
+                              className={`h-1.5 w-1.5 rounded-full ${
                                 st.status === 'error' ? 'bg-error' : 'bg-success'
                               }`}
                             />
                           </div>
 
                           <div
-                            className="mt-1.5 truncate text-xs font-bold text-on-surface"
+                            className="mt-1 truncate text-[11px] font-bold text-on-surface"
                             title={st.label}
                           >
                             {idx + 1}. {st.label}
                           </div>
 
                           <div
-                            className="mt-0.5 truncate rounded bg-surface-container px-1.5 py-0.5 font-mono text-[10px] text-on-surface-variant"
+                            className="mt-0.5 truncate rounded bg-surface-container px-1 py-0.5 font-mono text-[9.5px] text-on-surface-variant"
                             title={st.model || '—'}
                           >
                             {st.model || 'modèle interne'}
                           </div>
 
-                          <div className="mt-2 flex items-center justify-between font-mono text-[10px] tabular-nums">
+                          <div className="mt-1.5 flex items-center justify-between font-mono text-[9.5px] tabular-nums">
                             <span className="font-semibold text-on-surface">
                               {formatDuration(st.latency_ms)}
                             </span>
-                            <span className="text-[9px] text-on-surface-variant">
+                            <span className="text-[8.5px] text-on-surface-variant">
                               {st.tokens_per_sec > 0
                                 ? `${st.tokens_per_sec} tok/s`
                                 : st.tokens_out > 0
@@ -503,15 +503,15 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                       });
                     }}
                     title="Cliquer pour voir la réponse finale"
-                    className="group flex shrink-0 flex-col items-center gap-1 px-0.5"
+                    className="group flex shrink-0 flex-col items-center gap-0.5 px-0.5"
                   >
-                    <span className="inline-flex items-center gap-1 rounded-full border border-success/40 bg-success/10 px-2 py-0.5 text-[9px] font-semibold text-success transition group-hover:bg-success group-hover:text-white">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-success/40 bg-success/10 px-1.5 py-0.5 text-[9px] font-semibold text-success transition group-hover:bg-success group-hover:text-white">
                       <MessageSquare className="h-2.5 w-2.5" />
                       Sortie
                     </span>
                     <div className="flex items-center">
-                      <div className="h-0.5 w-6 rounded-full bg-success/50 transition group-hover:bg-success" />
-                      <ArrowRight className="-ml-1 h-3.5 w-3.5 text-success" />
+                      <div className="h-0.5 w-4 rounded-full bg-success/50 transition group-hover:bg-success" />
+                      <ArrowRight className="-ml-1 h-3 w-3 text-success" />
                     </div>
                   </button>
 
@@ -530,10 +530,10 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                       });
                     }}
                     title="Cliquer pour lire la réponse finale"
-                    className="flex w-[104px] shrink-0 flex-col items-center rounded-xl border border-success/40 bg-surface-container-lowest/95 p-2.5 text-center shadow-sm transition hover:border-success hover:shadow"
+                    className="flex w-[80px] shrink-0 flex-col items-center rounded-lg border border-success/40 bg-surface-container-lowest/95 p-2 text-center shadow-sm transition hover:border-success hover:shadow"
                   >
-                    <div className="flex h-7 w-7 items-center justify-center rounded-full bg-success/15 text-success">
-                      <Send className="h-3.5 w-3.5" />
+                    <div className="flex h-6 w-6 items-center justify-center rounded-full bg-success/15 text-success">
+                      <Send className="h-3 w-3" />
                     </div>
                     <div className="mt-1 text-[10px] font-bold text-on-surface">Réponse</div>
                     <div className="font-mono text-[9px] text-on-surface-variant">

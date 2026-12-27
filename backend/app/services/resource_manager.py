@@ -445,12 +445,25 @@ def get_network_info() -> Dict[str, Any]:
     def _fmt_url(host: str, port: int) -> str:
         return f"http://{host}" if port == 80 else f"http://{host}:{port}"
 
+    from app.services.public_tunnel import get_public_tunnel_status
+
+    tunnel = get_public_tunnel_status()
+    access_url = _fmt_url(lan_ip, active_port)
+    local_url = _fmt_url("127.0.0.1", active_port)
+    public_url = tunnel.get("public_url")
+
     return {
         "hostname": socket.gethostname(),
         "lan_ip": lan_ip,
         "active_port": active_port,
-        "access_url": _fmt_url(lan_ip, active_port),
-        "local_url": _fmt_url("127.0.0.1", active_port),
+        "access_url": access_url,
+        "local_url": local_url,
+        "public_url": public_url,
+        "public_tunnel_active": bool(tunnel.get("active")),
+        "public_tunnel_managed": bool(tunnel.get("managed")),
+        "api_url_lan": f"{access_url}/v1",
+        "api_url_local": f"{local_url}/v1",
+        "api_url_public": f"{public_url}/v1" if public_url else None,
         "port_candidates": candidates,
         "port_fallback_used": active_port != candidates[0] if candidates else False,
     }
