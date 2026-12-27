@@ -326,8 +326,9 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                   backgroundSize: '18px 18px',
                 }}
               >
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                  {/* Nœud Départ : Prompt */}
+                <div className="overflow-x-auto pb-1">
+                  <div className="mx-auto flex w-max items-center justify-center gap-1.5">
+                    {/* Nœud Départ : Prompt */}
                   <button
                     type="button"
                     onClick={() =>
@@ -539,6 +540,7 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                       {(tr.final_output || '').length} car.
                     </div>
                   </button>
+                  </div>
                 </div>
               </div>
 
