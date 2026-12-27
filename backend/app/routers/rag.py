@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import get_db
-from app.models import AuditLog, Tenant, User
+from app.models import AuditLog, PromptTrace, Tenant, User
 from app.schemas import RagEmbeddingTestRequest
 from app.security import get_current_user, log_audit, resolve_effective_tenant_id
 from app.services.ai_connector import test_embedding_endpoint
@@ -163,4 +163,46 @@ def get_audit_logs(
             "created_at": l.created_at.isoformat() if l.created_at else None,
         }
         for l in logs
+    ]
+
+
+@router.get("/prompt-traces", summary="Traces graphiques d'exécution par prompt (modèles, durées, chaîne et messages intermédiaires)")
+def get_prompt_traces(
+    tenant_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=40, ge=1, le=120),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    query = db.query(PromptTrace)
+    if user.role == "admin_plateforme" and not tenant_id:
+        traces = query.order_by(PromptTrace.created_at.desc()).limit(limit).all()
+    else:
+        eff_tid = resolve_effective_tenant_id(user, tenant_id)
+        traces = (
+            query.filter(PromptTrace.tenant_id == eff_tid)
+            .order_by(PromptTrace.created_at.desc())
+            .limit(limit)
+            .all()
+        )
+
+    return [
+        {
+            "id": t.id,
+            "tenant_id": t.tenant_id,
+            "actor_email": t.actor_email,
+            "source": t.source,
+            "prompt_text": t.prompt_text,
+            "final_output": t.final_output,
+            "chain_id": t.chain_id,
+            "chain_name": t.chain_name,
+            "route_type": t.route_type,
+            "tier_id": t.tier_id,
+            "status": t.status,
+            "total_latency_ms": t.total_latency_ms,
+            "total_tokens": t.total_tokens,
+            "models_used": t.models_used or [],
+            "steps": t.steps or [],
+            "created_at": t.created_at.isoformat() if t.created_at else None,
+        }
+        for t in traces
     ]

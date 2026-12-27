@@ -36,6 +36,7 @@ from app.services.resource_manager import (
     set_configured_orchestrator,
 )
 from app.services.vault_service import count_all_vault_files
+from app.services.model_pulls import list_model_pulls, pull_ollama_model_tracked
 
 router = APIRouter(prefix="/api/cluster", tags=["Cluster GPU & Ollama"])
 settings = get_settings()
@@ -373,6 +374,7 @@ async def cluster_status(
         "missing_models": missing_models,
         "gpus": gpus,
         "models": models_out,
+        "model_pulls": list_model_pulls(),
         "network": resources_eval["network"],
         "resources": resources_eval,
         "onboarding": onboarding_plan,
@@ -512,11 +514,11 @@ async def ensure_elastic_boss_fit(
                 )
             except Exception:
                 pass
-            # 2. Télécharge le nouveau palier Boss si absent
+            # 2. Télécharge le nouveau palier Boss si absent (suivi temps réel dans la barre supérieure)
             installed_names = {m.get("name") for m in installed_raw if m.get("name")}
             if to_model not in installed_names and not any(n.startswith(f"{to_model}:") for n in installed_names):
-                r_pull = await client.post(f"{ollama_base}/api/pull", json={"name": to_model, "stream": False})
-                if r_pull.status_code != 200:
+                ok_pull, _ = await pull_ollama_model_tracked(ollama_base, to_model, source="elastic_boss")
+                if not ok_pull:
                     return {"action": "none", "reason": f"pull_failed:{to_model}"}
             # 3. Charge le nouveau Boss en mémoire permanente
             r_load = await client.post(
@@ -599,14 +601,11 @@ async def activate_orchestrator(
                     quota = check_disk_quota_for_model(db, model_name, installed_raw, running_raw)
                     if not quota["allowed"]:
                         raise HTTPException(status_code=507, detail=quota["reason"])
-                    r_pull = await client.post(
-                        f"{ollama_base}/api/pull",
-                        json={"name": model_name, "stream": False},
-                    )
-                    if r_pull.status_code != 200:
+                    ok_pull, err_pull = await pull_ollama_model_tracked(ollama_base, model_name, source="onboarding")
+                    if not ok_pull:
                         raise HTTPException(
                             status_code=502,
-                            detail=f"Impossible de télécharger {model_name} via Ollama (HTTP {r_pull.status_code}).",
+                            detail=f"Impossible de télécharger {model_name} via Ollama ({err_pull}).",
                         )
                     pulled = True
 
@@ -866,6 +865,11 @@ async def unload_idle_models(
     }
 
 
+@router.get("/models/pulls", summary="Progression temps réel des installations de modèles Ollama")
+def get_model_pulls(user: User = Depends(get_current_user)):
+    return {"pulls": list_model_pulls()}
+
+
 @router.post("/models/pull", summary="Installer un modèle manquant dans Ollama (avec contrôle du quota disque)")
 async def pull_ollama_model(
     payload: ModelActionRequest,
@@ -878,21 +882,13 @@ async def pull_ollama_model(
     if not quota["allowed"]:
         raise HTTPException(status_code=507, detail=quota["reason"])
 
-    try:
-        async with httpx.AsyncClient(timeout=300.0, trust_env=False) as client:
-            resp = await client.post(
-                f"{ollama_base}/api/pull",
-                json={"name": payload.model, "stream": False},
-            )
-        if resp.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"Ollama HTTP {resp.status_code} lors de l'installation de {payload.model}.")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Installation impossible : {type(exc).__name__}")
+    ok_pull, msg = await pull_ollama_model_tracked(ollama_base, payload.model, source="manual")
+    if not ok_pull:
+        status_code = 502 if "HTTP" in msg else 503
+        raise HTTPException(status_code=status_code, detail=msg)
 
     log_audit(db, user.email, "MODEL_INSTALLED", "cluster", payload.model, user.tenant_id, detail=f"Installation {payload.model}")
-    return {"ok": True, "model": payload.model, "message": f"Modèle {payload.model} installé dans Ollama."}
+    return {"ok": True, "model": payload.model, "message": msg}
 
 
 @router.delete("/models/{model_name:path}", summary="Supprimer un modèle Ollama du disque pour libérer de l'espace")

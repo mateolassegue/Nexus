@@ -2,6 +2,7 @@
 
 import copy
 from datetime import datetime, timezone
+import time
 from typing import List
 import uuid
 import httpx
@@ -13,6 +14,8 @@ from app.models import AgentChain, ChainVersion, ChefProposal, Tenant, User
 from app.schemas import ChefPromptRequest, ChefProposalOut
 from app.security import assert_tenant_access, get_current_user, log_audit
 from app.services.chef_orchestrator import build_chef_proposal
+from app.services.prompt_trace import make_trace_step, record_prompt_trace
+from app.services.resource_manager import get_configured_orchestrator
 from app.services.diagnostics import recompute_chain_health, resolve_node_incidents
 from app.routers.chains import _validate_node_connectors
 from app.services.ws_manager import ws_manager
@@ -94,8 +97,9 @@ async def _bg_activate_chain_models(nodes: list) -> None:
                     db.close()
                 if not quota.get("allowed"):
                     return
-                r_pull = await client.post(f"{ollama_base}/api/pull", json={"name": first_model, "stream": False})
-                if r_pull.status_code != 200:
+                from app.services.model_pulls import pull_ollama_model_tracked
+                ok_pull, _ = await pull_ollama_model_tracked(ollama_base, first_model, source="chain_auto")
+                if not ok_pull:
                     return
             await client.post(
                 f"{ollama_base}/api/generate",
@@ -148,10 +152,31 @@ async def chef_propose(
     db: Session = Depends(get_db),
 ):
     chain = _get_chain(chain_id, user, db)
+    t0 = time.perf_counter()
     result = await build_chef_proposal(db, chain, payload.message, use_llm=payload.use_llm)
+    chef_ms = int((time.perf_counter() - t0) * 1000)
 
     status_value = "pending" if result["action_type"] == "modify" and result["after_snapshot"] else "info"
     prop_id = f"chef-{uuid.uuid4().hex[:8]}"
+    chef_model = (
+        get_configured_orchestrator() or "orchestrateur-local"
+        if result.get("mode_used") == "llm"
+        else "chef-regles-deterministes"
+    )
+    chef_steps = [
+        make_trace_step(
+            index=0,
+            node_id="chef-orchestrator",
+            label="Chef Orchestrateur",
+            role="chef",
+            model=chef_model,
+            latency_ms=chef_ms,
+            status="ok",
+            input_message=payload.message.strip(),
+            output_message=result["assistant_reply"],
+            handoff_label=f"Action : {result['action_type']} ({result['mode_used']})",
+        )
+    ]
 
     # Si aucune chaîne n'existe encore (`workspace`), on mémorise la proposition + l'historique pour que Valider/Refuser et la mémoire fonctionnent
     if chain.id == "workspace":
@@ -175,6 +200,20 @@ async def chef_propose(
         hist.append({"user": payload.message.strip(), "assistant": result["assistant_reply"]})
         if len(hist) > 12:
             del hist[:-12]
+        record_prompt_trace(
+            db,
+            tenant_id=chain.tenant_id,
+            actor_email=user.email,
+            source="chef_chat",
+            prompt_text=payload.message.strip(),
+            final_output=result["assistant_reply"],
+            steps=chef_steps,
+            chain_id="workspace",
+            chain_name="Chef Orchestrateur (Espace de travail)",
+            route_type="chef_orchestrator",
+            status="completed",
+            total_latency_ms=chef_ms,
+        )
         return out
 
     proposal = ChefProposal(
@@ -204,6 +243,20 @@ async def chef_propose(
         chain.id,
         chain.tenant_id,
         detail=f"Action={proposal.action_type}, mode={proposal.mode_used} (requête non journalisée)",
+    )
+    record_prompt_trace(
+        db,
+        tenant_id=chain.tenant_id,
+        actor_email=user.email,
+        source="chef_chat",
+        prompt_text=payload.message.strip(),
+        final_output=result["assistant_reply"],
+        steps=chef_steps,
+        chain_id=chain.id,
+        chain_name=f"Chef → {chain.name}",
+        route_type="chef_orchestrator",
+        status="completed",
+        total_latency_ms=chef_ms,
     )
     await ws_manager.broadcast_tenant(
         chain.tenant_id,

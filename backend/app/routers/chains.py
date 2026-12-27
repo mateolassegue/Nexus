@@ -37,6 +37,7 @@ from app.security import (
 from pydantic import BaseModel, Field
 from app.services.ai_connector import test_connector
 from app.services.chain_runner import execute_chain_real
+from app.services.prompt_trace import build_steps_from_chain_result, record_prompt_trace
 
 
 class ChainRunRequest(BaseModel):
@@ -639,5 +640,25 @@ async def run_chain_endpoint(
         status_code=200 if result["run_status"] == "completed" else 502,
         latency_ms=result["total_latency_ms"],
         detail=f"status={result['run_status']}, tokens={result['total_tokens']}, steps={len(result['steps'])} (prompt non journalisé)",
+    )
+    trace_steps = build_steps_from_chain_result(
+        user_input=payload.input,
+        chain_result=result,
+        chain_name=chain.name,
+    )
+    record_prompt_trace(
+        db,
+        tenant_id=chain.tenant_id,
+        actor_email=user.email,
+        source="chain_run",
+        prompt_text=payload.input,
+        final_output=result.get("final_output") or "",
+        steps=trace_steps,
+        chain_id=chain.id,
+        chain_name=chain.name,
+        route_type="multi_agent_chain",
+        status=result.get("run_status") or "completed",
+        total_latency_ms=int(result.get("total_latency_ms") or 0),
+        total_tokens=int(result.get("total_tokens") or 0),
     )
     return result

@@ -230,6 +230,8 @@ async def execute_chain_real(
                     "latency_ms": dur,
                     "hits_count": len(hits),
                     "sources": [h["source"] for h in hits],
+                    "input_message": user_input,
+                    "output_message": snippets or f"Aucun extrait pertinent trouvé ({dur} ms).",
                     "preview": f"{len(hits)} passage(s) trouvé(s) via {rag_res.get('model')} ({dur} ms).",
                 })
                 # Relais VRAM : libère immédiatement le modèle d'embedding après la recherche RAG
@@ -455,6 +457,7 @@ async def execute_chain_real(
                     "connector": conn.name,
                     "model": model_name,
                     "latency_ms": dur,
+                    "input_message": user_payload_content,
                     "error": err_msg,
                 })
                 break
@@ -555,6 +558,7 @@ async def execute_chain_real(
                 "tokens_in": tok_in,
                 "tokens_out": tok_out,
                 "tokens_per_sec": tps,
+                "input_message": user_payload_content,
                 "output": reply_text,
             })
 

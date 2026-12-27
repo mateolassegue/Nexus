@@ -284,3 +284,26 @@ class ClientRecord(Base):
     notes = Column(Text, nullable=False, default="")
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PromptTrace(Base):
+    """Trace structurée d'exécution d'un prompt (modèles, durées, chaîne et échanges intermédiaires)."""
+
+    __tablename__ = "prompt_traces"
+
+    id = Column(String(64), primary_key=True, index=True)
+    tenant_id = Column(String(64), nullable=True, index=True)
+    actor_email = Column(String(160), nullable=False, default="system")
+    source = Column(String(48), nullable=False, default="inbound_api")  # inbound_api | chain_run | chef_chat
+    prompt_text = Column(Text, nullable=False, default="")
+    final_output = Column(Text, nullable=False, default="")
+    chain_id = Column(String(64), nullable=True)
+    chain_name = Column(String(180), nullable=True)
+    route_type = Column(String(48), nullable=False, default="boss_direct")
+    tier_id = Column(String(16), nullable=True)
+    status = Column(String(24), nullable=False, default="completed")  # completed | failed
+    total_latency_ms = Column(Integer, nullable=False, default=0)
+    total_tokens = Column(Integer, nullable=False, default=0)
+    models_used = Column(JSON, nullable=False, default=list)
+    steps = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime(timezone=True), default=utcnow, index=True)

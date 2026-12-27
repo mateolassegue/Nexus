@@ -970,3 +970,119 @@ def test_installer_auto_installs_ollama_and_prereqs(monkeypatch):
     assert found == "/usr/local/bin/ollama"
     assert any(any("ollama.com/install.sh" in str(x) for x in c) for c in calls)
 
+
+def test_prompt_traces_endpoint_and_multi_tenant_isolation(client):
+    from app.database import SessionLocal
+    from app.services.prompt_trace import make_trace_step, record_prompt_trace
+
+    # Enregistre une trace multi-modèles sur tenant-alpha avec messages intermédiaires
+    with SessionLocal() as sdb:
+        tr = record_prompt_trace(
+            sdb,
+            tenant_id="tenant-alpha",
+            actor_email="operateur@alpha-elec.local",
+            source="inbound_api",
+            prompt_text="Audite ce script Python et propose un correctif",
+            final_output="Script audité et corrigé sans faille.",
+            chain_id="chain-alpha-stm32",
+            chain_name="Chaîne Code & Audit Sécurité",
+            route_type="multi_agent_chain",
+            tier_id="T6",
+            status="completed",
+            total_latency_ms=1450,
+            total_tokens=420,
+            steps=[
+                make_trace_step(
+                    index=0,
+                    node_id="boss-router",
+                    label="Boss Orchestrateur",
+                    role="boss",
+                    model="qwen3.5:9b-q4_K_M",
+                    latency_ms=250,
+                    input_message="Audite ce script Python et propose un correctif",
+                    output_message="Route choisie : Chaîne Code & Audit Sécurité",
+                    handoff_label="→ Codeur Senior",
+                ),
+                make_trace_step(
+                    index=1,
+                    node_id="a1-coder",
+                    label="Codeur Senior",
+                    role="agent",
+                    model="qwen2.5-coder:32b",
+                    latency_ms=700,
+                    tokens_in=80,
+                    tokens_out=180,
+                    tokens_per_sec=45.2,
+                    input_message="Audite ce script Python et propose un correctif",
+                    output_message="Brouillon de correctif Python généré.",
+                    handoff_label="Brouillon transmis",
+                ),
+                make_trace_step(
+                    index=2,
+                    node_id="a2-audit",
+                    label="Auditeur Sécurité",
+                    role="tool",
+                    model="deepseek-r1:14b",
+                    latency_ms=500,
+                    tokens_in=90,
+                    tokens_out=70,
+                    tokens_per_sec=38.0,
+                    input_message="Brouillon de correctif Python généré.",
+                    output_message="Script audité et corrigé sans faille.",
+                    handoff_label="Réponse finale",
+                ),
+            ],
+        )
+        assert tr is not None
+
+    # Alpha voit sa trace complète (modèles, durées, chaîne, messages intermédiaires)
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+    r_alpha = client.get("/api/rag/prompt-traces")
+    assert r_alpha.status_code == 200, r_alpha.text
+    traces_alpha = r_alpha.json()
+    match = next((t for t in traces_alpha if t["id"] == tr.id), None)
+    assert match is not None
+    assert match["chain_name"] == "Chaîne Code & Audit Sécurité"
+    assert match["models_used"] == ["qwen3.5:9b-q4_K_M", "qwen2.5-coder:32b", "deepseek-r1:14b"]
+    assert len(match["steps"]) == 3
+    assert match["steps"][1]["output_message"] == "Brouillon de correctif Python généré."
+    assert match["steps"][2]["input_message"] == "Brouillon de correctif Python généré."
+
+    # Isolation multi-tenant stricte : Beta ne doit PAS voir la trace Alpha
+    _login(client, "ingenieur@beta-erp.local", "BetaDemo2026!")
+    r_beta = client.get("/api/rag/prompt-traces")
+    assert r_beta.status_code == 200
+    assert all(t["id"] != tr.id for t in r_beta.json())
+    assert client.get("/api/rag/prompt-traces?tenant_id=tenant-alpha").status_code == 403
+
+
+def test_model_pulls_progress_exposed_in_cluster_status(client):
+    from app.services.model_pulls import register_pull_state_for_test
+
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+    register_pull_state_for_test(
+        "qwen3.5:9b-q4_K_M",
+        status="downloading",
+        stage="Téléchargement des poids...",
+        percent=42,
+        completed_bytes=int(2.8 * (1024 ** 3)),
+        total_bytes=int(6.6 * (1024 ** 3)),
+    )
+    try:
+        r_pulls = client.get("/api/cluster/models/pulls")
+        assert r_pulls.status_code == 200
+        pulls = r_pulls.json()["pulls"]
+        item = next((p for p in pulls if p["model"] == "qwen3.5:9b-q4_K_M"), None)
+        assert item is not None
+        assert item["status"] == "downloading"
+        assert item["percent"] == 42
+
+        r_status = client.get("/api/cluster/status")
+        assert r_status.status_code == 200
+        st_pulls = r_status.json().get("model_pulls") or []
+        assert any(p["model"] == "qwen3.5:9b-q4_K_M" and p["percent"] == 42 for p in st_pulls)
+    finally:
+        register_pull_state_for_test("qwen3.5:9b-q4_K_M", remove=True)
+
+
+

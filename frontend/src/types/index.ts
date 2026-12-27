@@ -491,6 +491,21 @@ export interface ClusterResources {
   model_compatibility: ModelCompatibilityItem[];
 }
 
+export interface ModelPullProgress {
+  model: string;
+  status: 'starting' | 'downloading' | 'completed' | 'error';
+  stage: string;
+  percent: number;
+  completed_gb: number;
+  total_gb: number;
+  speed_mb_s: number;
+  source: string;
+  error?: string | null;
+  started_at?: number | null;
+  updated_at?: number | null;
+  finished_at?: number | null;
+}
+
 export interface ClusterStatus {
   ollama_online: boolean;
   ollama_url: string;
@@ -519,6 +534,7 @@ export interface ClusterStatus {
   missing_models?: string[];
   gpus: ClusterGpuInfo[];
   models: ClusterModel[];
+  model_pulls?: ModelPullProgress[];
   network?: ClusterNetworkInfo;
   resources?: ClusterResources;
   onboarding?: ClusterOnboarding;

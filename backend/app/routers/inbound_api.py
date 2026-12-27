@@ -38,6 +38,11 @@ from app.services.boss_router import (
 )
 from app.services.chain_runner import execute_chain_real
 from app.services.local_rag import search_tenant_documents
+from app.services.prompt_trace import (
+    build_steps_from_chain_result,
+    make_trace_step,
+    record_prompt_trace,
+)
 from app.services.resource_manager import (
     evaluate_resources,
     get_configured_orchestrator,
@@ -829,26 +834,37 @@ def _live_orchestrated_sse_response(
 
                     # Recherche Web temps réel si l'agent est `agent-web-search`
                     web_ctx = ""
+                    web_ms = 0
+                    web_summary = ""
                     if eco_agent["key"] == "agent-web-search":
                         yield emit_status("🌐 **Recherche Web temps réel** — Interrogation des sources en direct...\n", model_label_out)
+                        web_t0 = time.perf_counter()
                         try:
                             mem_city = get_remembered_city(tenant_id) or "Paris"
                             web_res = await fetch_live_web_context(effective_prompt, default_city=mem_city)
                             web_ctx = web_res.get("context_text") or ""
-                            yield emit_status(f"   ✓ {web_res.get('summary_label')}\n", model_label_out)
+                            web_summary = str(web_res.get("summary_label") or "Sources web récupérées")
+                            yield emit_status(f"   ✓ {web_summary}\n", model_label_out)
                         except Exception:
                             yield emit_status("   • Recherche web indisponible (repli hors-ligne)\n", model_label_out)
+                        web_ms = int((time.perf_counter() - web_t0) * 1000)
 
                     # RAG documentaire réel si activé
                     rag_ctx = ""
+                    rag_ms = 0
+                    rag_hits_count = 0
+                    rag_model_used = "bge-m3"
                     if resolved_ag["use_rag"] and "source :" not in prompt.lower() and "sources officielles" not in prompt.lower():
                         yield emit_status("📚 **Salle d'archives (`bge-m3`)** — Recherche dans les documents internes...\n", model_label_out)
+                        rag_t0 = time.perf_counter()
                         try:
                             with SessionLocal() as sdb:
                                 tenant_obj = sdb.query(Tenant).filter(Tenant.id == tenant_id).first()
                                 if tenant_obj:
                                     rag_res = await search_tenant_documents(tenant_obj, prompt, top_k=4)
+                                    rag_model_used = str(rag_res.get("model") or "bge-m3")
                                     hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.42]
+                                    rag_hits_count = len(hits)
                                     if hits:
                                         rag_ctx = "\n\n".join(f"[Source : {h['source']}]\n{h['text']}" for h in hits)
                                         yield emit_status(f"   ✓ {len(hits)} extrait(s) pertinent(s) trouvé(s)\n", model_label_out)
@@ -856,6 +872,7 @@ def _live_orchestrated_sse_response(
                                         yield emit_status("   • Aucun document spécifique trouvé — réponse prudente sans invention\n", model_label_out)
                         except Exception:
                             pass
+                        rag_ms = int((time.perf_counter() - rag_t0) * 1000)
 
                     sys_p = resolved_ag["system_prompt"] + mem_block + client_sys_ctx
                     if web_ctx:
@@ -1047,7 +1064,76 @@ def _live_orchestrated_sse_response(
                         await lease_ctx.__aexit__(None, None, None)
 
                     latency_ms = int((time.perf_counter() - t0) * 1000)
+                    agent_ms = max(0, int((time.perf_counter() - gen_t0) * 1000))
                     tps = round(tok_out / (eval_ns / 1e9), 1) if eval_ns > 0 else round(tok_out / max(0.05, latency_ms / 1000.0), 1)
+                    trace_steps_a: List[Dict[str, Any]] = []
+                    step_i = 0
+                    if boss_decision:
+                        trace_steps_a.append(
+                            make_trace_step(
+                                index=step_i,
+                                node_id="boss-router",
+                                label="Boss Orchestrateur",
+                                role="boss",
+                                model=str(boss_decision.get("boss_model") or ""),
+                                latency_ms=int(boss_decision.get("routing_ms") or 0),
+                                input_message=prompt,
+                                output_message=f"Délégation vers {resolved_ag['name']} ({used_model})\nMotif : {boss_decision.get('reason') or 'routage sémantique'}",
+                                handoff_label=f"→ {resolved_ag['name']}",
+                            )
+                        )
+                        step_i += 1
+                    if web_ctx:
+                        trace_steps_a.append(
+                            make_trace_step(
+                                index=step_i,
+                                node_id="web-search",
+                                label="Recherche Web temps réel",
+                                role="web_search",
+                                model="web-live",
+                                latency_ms=web_ms,
+                                input_message=effective_prompt,
+                                output_message=web_ctx,
+                                handoff_label=web_summary or "Contexte web transmis",
+                            )
+                        )
+                        step_i += 1
+                    if rag_ctx:
+                        trace_steps_a.append(
+                            make_trace_step(
+                                index=step_i,
+                                node_id="rag-search",
+                                label="Salle d'archives (RAG)",
+                                role="rag",
+                                model=rag_model_used,
+                                latency_ms=rag_ms,
+                                input_message=prompt,
+                                output_message=rag_ctx,
+                                handoff_label=f"{rag_hits_count} extrait(s) RAG",
+                            )
+                        )
+                        step_i += 1
+                    agent_in_preview = prompt
+                    if web_ctx:
+                        agent_in_preview += f"\n\n[Contexte Web transmis]\n{web_ctx[:1500]}"
+                    if rag_ctx:
+                        agent_in_preview += f"\n\n[Extraits RAG transmis]\n{rag_ctx[:1500]}"
+                    trace_steps_a.append(
+                        make_trace_step(
+                            index=step_i,
+                            node_id=eco_agent["key"],
+                            label=resolved_ag["name"],
+                            role="agent",
+                            model=used_model,
+                            latency_ms=agent_ms,
+                            tokens_in=tok_in,
+                            tokens_out=tok_out,
+                            tokens_per_sec=tps,
+                            input_message=agent_in_preview,
+                            output_message=full_content,
+                            handoff_label="Réponse finale",
+                        )
+                    )
                     with SessionLocal() as sdb:
                         _record_inbound_telemetry(
                             db=sdb,
@@ -1069,6 +1155,22 @@ def _live_orchestrated_sse_response(
                             status_code=200,
                             latency_ms=latency_ms,
                             detail=f"agent={eco_agent['key']}, model={used_model}, tier={active_tier_id}, stream=live",
+                        )
+                        record_prompt_trace(
+                            sdb,
+                            tenant_id=tenant_id,
+                            actor_email=f"api:{key_label}",
+                            source="inbound_api",
+                            prompt_text=prompt,
+                            final_output=full_content,
+                            steps=trace_steps_a,
+                            chain_id=eco_agent["key"],
+                            chain_name=f"Boss → {resolved_ag['name']}" if boss_decision else resolved_ag["name"],
+                            route_type="boss_to_agent" if boss_decision else "agent_direct",
+                            tier_id=active_tier_id,
+                            status="completed",
+                            total_latency_ms=latency_ms,
+                            total_tokens=tok_in + tok_out,
                         )
 
                     yield _sse_chunk(
@@ -1139,6 +1241,30 @@ def _live_orchestrated_sse_response(
 
                 out_txt = res_ch.get("final_output") or ""
                 tot_tok = int(res_ch.get("total_tokens") or 0)
+                ch_latency_ms = int((time.perf_counter() - t0) * 1000)
+                with SessionLocal() as sdb:
+                    ch_steps = build_steps_from_chain_result(
+                        user_input=prompt,
+                        chain_result=res_ch,
+                        boss_decision=boss_decision,
+                        chain_name=matched_chain_name or matched_chain_id,
+                    )
+                    record_prompt_trace(
+                        sdb,
+                        tenant_id=tenant_id,
+                        actor_email=f"api:{key_label}",
+                        source="inbound_api",
+                        prompt_text=prompt,
+                        final_output=out_txt,
+                        steps=ch_steps,
+                        chain_id=matched_chain_id,
+                        chain_name=matched_chain_name or matched_chain_id,
+                        route_type="multi_agent_chain",
+                        tier_id=active_tier_id,
+                        status=str(res_ch.get("run_status") or "completed"),
+                        total_latency_ms=ch_latency_ms,
+                        total_tokens=tot_tok,
+                    )
                 yield emit_status(f"✅ **Chaîne terminée** ({tot_tok} tokens)\n", chain_label)
                 yield emit_content(out_txt, chain_label)
                 yield _sse_chunk(
@@ -1172,15 +1298,22 @@ def _live_orchestrated_sse_response(
 
             # RAG léger si pertinent
             rag_ctx = ""
+            rag_ms_c = 0
+            rag_hits_c = 0
+            rag_model_c = "bge-m3"
             try:
+                rag_t0_c = time.perf_counter()
                 with SessionLocal() as sdb:
                     tenant_obj = sdb.query(Tenant).filter(Tenant.id == tenant_id).first()
                     if tenant_obj:
                         rag_res = await search_tenant_documents(tenant_obj, prompt, top_k=3)
+                        rag_model_c = str(rag_res.get("model") or "bge-m3")
                         hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.45]
+                        rag_hits_c = len(hits)
                         if hits:
                             rag_ctx = "\n\n".join(f"[{h['source']}]\n{h['text']}" for h in hits)
                             yield emit_status(f"📚 **Salle d'archives (`bge-m3`)** — {len(hits)} extrait(s) injecté(s)\n", used_model)
+                rag_ms_c = int((time.perf_counter() - rag_t0_c) * 1000)
             except Exception:
                 pass
 
@@ -1202,6 +1335,11 @@ def _live_orchestrated_sse_response(
             ]
             boss_ref = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
 
+            direct_chunks: List[str] = []
+            direct_tok_in = 0
+            direct_tok_out = 0
+            direct_eval_ns = 0
+            direct_t0 = time.perf_counter()
             async with vram_coordinator.acquire(used_model, boss_ref):
                 async with httpx.AsyncClient(timeout=180.0, verify=False, trust_env=False) as client:
                     async with client.stream(
@@ -1227,9 +1365,83 @@ def _live_orchestrated_sse_response(
                                 continue
                             tok_txt = (ev.get("message") or {}).get("content") or ""
                             if tok_txt:
+                                direct_chunks.append(tok_txt)
                                 yield emit_content(tok_txt, used_model)
                             if ev.get("done"):
+                                direct_tok_in = int(ev.get("prompt_eval_count") or 0)
+                                direct_tok_out = int(ev.get("eval_count") or 0)
+                                direct_eval_ns = int(ev.get("eval_duration") or 0)
                                 break
+
+            direct_full = "".join(direct_chunks)
+            direct_gen_ms = int((time.perf_counter() - direct_t0) * 1000)
+            direct_total_ms = int((time.perf_counter() - t0) * 1000)
+            direct_tps = round(direct_tok_out / (direct_eval_ns / 1e9), 1) if direct_eval_ns > 0 else 0.0
+            steps_c: List[Dict[str, Any]] = []
+            si = 0
+            if boss_decision:
+                steps_c.append(
+                    make_trace_step(
+                        index=si,
+                        node_id="boss-router",
+                        label="Boss Orchestrateur",
+                        role="boss",
+                        model=str(boss_decision.get("boss_model") or used_model),
+                        latency_ms=int(boss_decision.get("routing_ms") or 0),
+                        input_message=prompt,
+                        output_message=f"Traitement direct par le Boss ({used_model})\nMotif : {boss_decision.get('reason') or 'réponse directe'}",
+                        handoff_label="Traitement direct",
+                    )
+                )
+                si += 1
+            if rag_ctx:
+                steps_c.append(
+                    make_trace_step(
+                        index=si,
+                        node_id="rag-search",
+                        label="Salle d'archives (RAG)",
+                        role="rag",
+                        model=rag_model_c,
+                        latency_ms=rag_ms_c,
+                        input_message=prompt,
+                        output_message=rag_ctx,
+                        handoff_label=f"{rag_hits_c} extrait(s) RAG",
+                    )
+                )
+                si += 1
+            steps_c.append(
+                make_trace_step(
+                    index=si,
+                    node_id="boss-direct",
+                    label="Réponse Directe Nexus",
+                    role="agent",
+                    model=used_model,
+                    latency_ms=direct_gen_ms,
+                    tokens_in=direct_tok_in,
+                    tokens_out=direct_tok_out,
+                    tokens_per_sec=direct_tps,
+                    input_message=f"{prompt}\n\n[Extraits RAG]\n{rag_ctx[:1500]}" if rag_ctx else prompt,
+                    output_message=direct_full,
+                    handoff_label="Réponse finale",
+                )
+            )
+            with SessionLocal() as sdb:
+                record_prompt_trace(
+                    sdb,
+                    tenant_id=tenant_id,
+                    actor_email=f"api:{key_label}",
+                    source="inbound_api",
+                    prompt_text=prompt,
+                    final_output=direct_full,
+                    steps=steps_c,
+                    chain_id="direct",
+                    chain_name=f"Boss Direct ({used_model})",
+                    route_type="boss_direct",
+                    tier_id=active_tier_id,
+                    status="completed",
+                    total_latency_ms=direct_total_ms,
+                    total_tokens=direct_tok_in + direct_tok_out,
+                )
 
             yield _sse_chunk(cid, created, used_model, finish_reason="stop")
             yield "data: [DONE]\n\n"
@@ -1485,6 +1697,57 @@ async def openai_chat_completions(
             latency_ms=latency_ms,
             detail=f"tools={len(tool_names)}, calls={len(tool_calls)}",
         )
+        tool_steps: List[Dict[str, Any]] = []
+        ti = 0
+        if boss_decision:
+            tool_steps.append(
+                make_trace_step(
+                    index=ti,
+                    node_id="boss-router",
+                    label="Boss Orchestrateur",
+                    role="boss",
+                    model=str(boss_decision.get("boss_model") or ""),
+                    latency_ms=int(boss_decision.get("routing_ms") or 0),
+                    input_message=prompt,
+                    output_message=f"Délégation outils → {routed_agent_key or used_model}\nOutils : {', '.join(sorted(tool_names))}",
+                    handoff_label="→ Appel d'outils",
+                )
+            )
+            ti += 1
+        tool_out_txt = (
+            json.dumps(tool_calls, ensure_ascii=False, indent=2) if tool_calls else reply_txt
+        )
+        tool_steps.append(
+            make_trace_step(
+                index=ti,
+                node_id=routed_agent_key or "tool-agent",
+                label=f"Agent Outils ({routed_agent_key or used_model})",
+                role="tool",
+                model=used_model,
+                latency_ms=max(0, latency_ms - (int(boss_decision.get("routing_ms") or 0) if boss_decision else 0)),
+                tokens_in=tok_in,
+                tokens_out=tok_out,
+                input_message=prompt,
+                output_message=tool_out_txt,
+                handoff_label=f"{len(tool_calls)} appel(s) d'outil" if tool_calls else "Réponse finale",
+            )
+        )
+        record_prompt_trace(
+            db,
+            tenant_id=key_obj.tenant_id,
+            actor_email=f"api:{key_obj.label}",
+            source="inbound_api",
+            prompt_text=prompt,
+            final_output=tool_out_txt,
+            steps=tool_steps,
+            chain_id=routed_agent_key or "tool_calling",
+            chain_name=f"Tool Calling → {routed_agent_key or used_model}",
+            route_type="tool_calling",
+            tier_id=active_tier_id,
+            status="completed",
+            total_latency_ms=latency_ms,
+            total_tokens=tok_in + tok_out,
+        )
         resp_tool_obj: Dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
             "object": "chat.completion",
@@ -1667,6 +1930,86 @@ async def openai_chat_completions(
             latency_ms=latency_ms,
             detail=f"agent={eco_agent_direct['key']}, model={used_model}, tier={tier_id}",
         )
+        m2_steps: List[Dict[str, Any]] = []
+        m2i = 0
+        if boss_decision:
+            m2_steps.append(
+                make_trace_step(
+                    index=m2i,
+                    node_id="boss-router",
+                    label="Boss Orchestrateur",
+                    role="boss",
+                    model=str(boss_decision.get("boss_model") or ""),
+                    latency_ms=int(boss_decision.get("routing_ms") or 0),
+                    input_message=prompt,
+                    output_message=f"Délégation → {resolved_ag['name']} ({used_model})\nMotif : {boss_decision.get('reason') or 'routage sémantique'}",
+                    handoff_label=f"→ {resolved_ag['name']}",
+                )
+            )
+            m2i += 1
+        if web_ctx:
+            m2_steps.append(
+                make_trace_step(
+                    index=m2i,
+                    node_id="web-search",
+                    label="Recherche Web temps réel",
+                    role="web_search",
+                    model="web-live",
+                    latency_ms=0,
+                    input_message=effective_prompt_m2,
+                    output_message=web_ctx,
+                    handoff_label="Contexte web transmis",
+                )
+            )
+            m2i += 1
+        if rag_ctx:
+            m2_steps.append(
+                make_trace_step(
+                    index=m2i,
+                    node_id="rag-search",
+                    label="Salle d'archives (RAG)",
+                    role="rag",
+                    model="bge-m3",
+                    latency_ms=0,
+                    input_message=prompt,
+                    output_message=rag_ctx,
+                    handoff_label="Extraits RAG transmis",
+                )
+            )
+            m2i += 1
+        m2_agent_ms = max(0, latency_ms - (int(boss_decision.get("routing_ms") or 0) if boss_decision else 0))
+        m2_steps.append(
+            make_trace_step(
+                index=m2i,
+                node_id=eco_agent_direct["key"],
+                label=resolved_ag["name"],
+                role="agent",
+                model=used_model,
+                latency_ms=m2_agent_ms,
+                tokens_in=tok_in,
+                tokens_out=tok_out,
+                tokens_per_sec=tps,
+                input_message=f"{prompt}\n\n[Contexte injecté]\n{(web_ctx or rag_ctx)[:1500]}" if (web_ctx or rag_ctx) else prompt,
+                output_message=content,
+                handoff_label="Réponse finale",
+            )
+        )
+        record_prompt_trace(
+            db,
+            tenant_id=key_obj.tenant_id,
+            actor_email=f"api:{key_obj.label}",
+            source="inbound_api",
+            prompt_text=prompt,
+            final_output=content,
+            steps=m2_steps,
+            chain_id=eco_agent_direct["key"],
+            chain_name=f"Boss → {resolved_ag['name']}" if boss_decision else resolved_ag["name"],
+            route_type="boss_to_agent" if boss_decision else "agent_direct",
+            tier_id=tier_id,
+            status="completed",
+            total_latency_ms=latency_ms,
+            total_tokens=tok_in + tok_out,
+        )
         model_label_out = (
             f"boss:{boss_decision['boss_model']}->{eco_agent_direct['key']}@{used_model}"
             if boss_decision
@@ -1818,6 +2161,35 @@ async def openai_chat_completions(
             status_code=200,
             latency_ms=latency_ms,
             detail=f"Fast-Path /v1/chat/completions ({tok} tokens)",
+        )
+        record_prompt_trace(
+            db,
+            tenant_id=key_obj.tenant_id,
+            actor_email=f"api:{key_obj.label}",
+            source="inbound_api",
+            prompt_text=prompt,
+            final_output=reply_text,
+            steps=[
+                make_trace_step(
+                    index=0,
+                    node_id="fast-path",
+                    label="Réponse Rapide (Fast-Path)",
+                    role="boss",
+                    model=fast_model,
+                    latency_ms=latency_ms,
+                    tokens_out=tok,
+                    input_message=prompt,
+                    output_message=reply_text,
+                    handoff_label="Réponse directe",
+                )
+            ],
+            chain_id="fast-path",
+            chain_name=f"Fast-Path ({fast_model})",
+            route_type="fast_path",
+            tier_id=active_tier_id,
+            status="completed",
+            total_latency_ms=latency_ms,
+            total_tokens=tok,
         )
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
@@ -2028,6 +2400,93 @@ async def openai_chat_completions(
         latency_ms=latency_ms,
         detail=f"Appel /v1/chat/completions → {used_model} ({total_tokens} tokens)",
     )
+    if matched_chain is not None:
+        m3_steps = build_steps_from_chain_result(
+            user_input=prompt,
+            chain_result=result,
+            boss_decision=boss_decision,
+            chain_name=matched_chain.name,
+        )
+        record_prompt_trace(
+            db,
+            tenant_id=key_obj.tenant_id,
+            actor_email=f"api:{key_obj.label}",
+            source="inbound_api",
+            prompt_text=prompt,
+            final_output=content,
+            steps=m3_steps,
+            chain_id=matched_chain.id,
+            chain_name=matched_chain.name,
+            route_type="multi_agent_chain",
+            tier_id=active_tier_id,
+            status="completed" if ok_status else "failed",
+            total_latency_ms=latency_ms,
+            total_tokens=total_tokens,
+        )
+    elif not is_meta_task:
+        m3_direct_steps: List[Dict[str, Any]] = []
+        d_i = 0
+        if boss_decision:
+            m3_direct_steps.append(
+                make_trace_step(
+                    index=d_i,
+                    node_id="boss-router",
+                    label="Boss Orchestrateur",
+                    role="boss",
+                    model=str(boss_decision.get("boss_model") or used_model),
+                    latency_ms=int(boss_decision.get("routing_ms") or 0),
+                    input_message=prompt,
+                    output_message=f"Traitement direct ({used_model})\nMotif : {boss_decision.get('reason') or 'direct'}",
+                    handoff_label="→ Réponse directe",
+                )
+            )
+            d_i += 1
+        if rag_ctx:
+            m3_direct_steps.append(
+                make_trace_step(
+                    index=d_i,
+                    node_id="rag-search",
+                    label="Salle d'archives (RAG)",
+                    role="rag",
+                    model="bge-m3",
+                    latency_ms=0,
+                    input_message=prompt,
+                    output_message=rag_ctx,
+                    handoff_label="Extraits RAG transmis",
+                )
+            )
+            d_i += 1
+        m3_direct_steps.append(
+            make_trace_step(
+                index=d_i,
+                node_id="boss-direct",
+                label="Réponse Directe Nexus",
+                role="agent",
+                model=used_model,
+                latency_ms=max(0, latency_ms - (int(boss_decision.get("routing_ms") or 0) if boss_decision else 0)),
+                tokens_out=total_tokens,
+                status="ok" if ok_status else "error",
+                input_message=f"{prompt}\n\n[Extraits RAG]\n{rag_ctx[:1500]}" if rag_ctx else prompt,
+                output_message=content,
+                handoff_label="Réponse finale",
+            )
+        )
+        record_prompt_trace(
+            db,
+            tenant_id=key_obj.tenant_id,
+            actor_email=f"api:{key_obj.label}",
+            source="inbound_api",
+            prompt_text=prompt,
+            final_output=content,
+            steps=m3_direct_steps,
+            chain_id="direct",
+            chain_name=f"Boss Direct ({used_model})",
+            route_type="boss_direct",
+            tier_id=active_tier_id,
+            status="completed" if ok_status else "failed",
+            total_latency_ms=latency_ms,
+            total_tokens=total_tokens,
+        )
 
     resp_final: Dict[str, Any] = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",

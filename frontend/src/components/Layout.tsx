@@ -1,24 +1,29 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   Bot,
+  CheckCircle2,
   Cpu,
+  Download,
   FileText,
   GitBranch,
   HardDrive,
+  Loader2,
   LogOut,
   MessageSquare,
   Search,
   Server,
   Settings,
   Shield,
+  Workflow,
   X,
 } from 'lucide-react';
 import { apiFetch, withTenantParam } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { formatTimeFr } from '../lib/format';
 import { ClusterStatus } from '../types';
+import { PromptTraceEntry, PromptTracesTab } from './PromptTracesTab';
 import { SettingsModal } from './SettingsModal';
 
 interface AuditLogEntry {
@@ -167,12 +172,23 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const navigate = useNavigate();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [logsTab, setLogsTab] = useState<'audit' | 'traces'>('traces');
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
+  const [promptTraces, setPromptTraces] = useState<PromptTraceEntry[]>([]);
   const [logFilter, setLogFilter] = useState<LogCategory>('all');
   const [logSearch, setLogSearch] = useState('');
   const [cluster, setCluster] = useState<ClusterStatus | null>(null);
+  const [pullsOpen, setPullsOpen] = useState(false);
+  const [triggeringPull, setTriggeringPull] = useState<string | null>(null);
+  const pullsRef = useRef<HTMLDivElement | null>(null);
 
   const isAdmin = user?.role === 'admin_plateforme';
+  const modelPulls = cluster?.model_pulls || [];
+  const activePulls = useMemo(
+    () => modelPulls.filter((p) => p.status === 'starting' || p.status === 'downloading'),
+    [modelPulls],
+  );
+  const hasActivePulls = activePulls.length > 0;
 
   const fetchCluster = () => {
     apiFetch<ClusterStatus>('/api/cluster/status').then(setCluster).catch(() => {});
@@ -180,22 +196,57 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
   useEffect(() => {
     fetchCluster();
-    const timer = setInterval(fetchCluster, 6000);
+    const intervalMs = hasActivePulls || pullsOpen ? 1500 : 6000;
+    const timer = setInterval(fetchCluster, intervalMs);
     return () => clearInterval(timer);
-  }, []);
+  }, [hasActivePulls, pullsOpen]);
 
-  const fetchLogs = async () => {
+  useEffect(() => {
+    if (!pullsOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (pullsRef.current && !pullsRef.current.contains(e.target as Node)) {
+        setPullsOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPullsOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [pullsOpen]);
+
+  const handleQuickPull = async (modelName: string) => {
+    if (!modelName || triggeringPull) return;
+    setTriggeringPull(modelName);
     try {
-      const data = await apiFetch<AuditLogEntry[]>(
-        withTenantParam('/api/rag/audit-logs?limit=120', isAdmin ? activeTenantId : null),
-      );
-      setLogs(data);
+      await apiFetch('/api/cluster/models/pull', {
+        method: 'POST',
+        body: JSON.stringify({ model: modelName }),
+      });
     } catch {
-      // keep previous logs on transient error
+      // statut affiché via model_pulls
+    } finally {
+      setTriggeringPull(null);
+      fetchCluster();
     }
   };
 
+  const fetchLogs = async () => {
+    const tenantArg = isAdmin ? activeTenantId : null;
+    const [auditRes, tracesRes] = await Promise.allSettled([
+      apiFetch<AuditLogEntry[]>(withTenantParam('/api/rag/audit-logs?limit=120', tenantArg)),
+      apiFetch<PromptTraceEntry[]>(withTenantParam('/api/rag/prompt-traces?limit=60', tenantArg)),
+    ]);
+    if (auditRes.status === 'fulfilled') setLogs(auditRes.value);
+    if (tracesRes.status === 'fulfilled') setPromptTraces(tracesRes.value);
+  };
+
   const openLogs = async () => {
+    setLogsTab('traces');
     setLogsOpen(true);
     await fetchLogs();
   };
@@ -255,24 +306,241 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
   const vramPct = cluster?.vram_pct ?? 0;
   const storagePct = cluster?.storage_pct ?? 0;
+  const primaryActivePull = activePulls[0] || null;
+  const recentCompletedPull = !primaryActivePull
+    ? modelPulls.find((p) => p.status === 'completed') || null
+    : null;
+  const recentErrorPull = !primaryActivePull
+    ? modelPulls.find((p) => p.status === 'error') || null
+    : null;
+  const missingModels = cluster?.missing_models || [];
+  const installedCount = cluster?.models?.length ?? 0;
 
   return (
     <div className="flex min-h-screen flex-col bg-surface text-on-surface">
-      {/* Barre unique fusionnée : Nexus | Capacité VRAM | Log | Paramètres | Compte | Exit */}
-      <header className="sticky top-0 z-40 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-outline-variant bg-surface-container-lowest px-5">
-        {/* Nom de l'interface : Nexus */}
-        <Link to="/" className="flex shrink-0 items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary text-on-primary">
-            <Cpu className="h-4 w-4" />
+      {/* Barre unique fusionnée : Nexus | Installations modèles | Capacité VRAM | Stockage | Compte | Log | Paramètres | Exit */}
+      <header className="sticky top-0 z-40 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-outline-variant bg-surface-container-lowest px-5">
+        {/* Gauche : Nexus + Suivi temps réel des installations de modèles */}
+        <div className="flex min-w-0 items-center gap-3">
+          <Link to="/" className="flex shrink-0 items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary text-on-primary">
+              <Cpu className="h-4 w-4" />
+            </div>
+            <span className="font-headline text-base font-bold tracking-tight text-on-surface">
+              Nexus
+            </span>
+            <span
+              title={cluster?.ollama_online ? 'Cluster en ligne' : 'Ollama hors ligne'}
+              className={`h-2 w-2 rounded-full ${cluster?.ollama_online ? 'bg-success' : 'bg-error'}`}
+            />
+          </Link>
+
+          <div className="hidden h-5 w-px bg-outline-variant sm:block" />
+
+          {/* Suivi des installations de modèles (barre en haut + popover détaillé) */}
+          <div ref={pullsRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setPullsOpen((o) => !o);
+                fetchCluster();
+              }}
+              title="Suivi des installations de modèles Ollama"
+              className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                primaryActivePull
+                  ? 'border-primary/50 bg-primary/12 text-on-surface shadow-sm'
+                  : recentErrorPull
+                    ? 'border-error/40 bg-error/10 text-error'
+                    : recentCompletedPull
+                      ? 'border-success/40 bg-success/10 text-success'
+                      : missingModels.length > 0
+                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-400 hover:bg-amber-500/15'
+                        : 'border-outline-variant bg-surface-container-low text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface'
+              }`}
+            >
+              {primaryActivePull ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
+                  <span className="max-w-[130px] truncate font-mono text-[11px] font-semibold text-on-surface">
+                    {primaryActivePull.model}
+                  </span>
+                  <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-surface-container-high sm:block">
+                    <div
+                      className="h-full rounded-full bg-primary transition-all duration-300"
+                      style={{ width: `${Math.max(5, primaryActivePull.percent)}%` }}
+                    />
+                  </div>
+                  <span className="font-mono text-[10px] font-bold tabular-nums text-primary">
+                    {primaryActivePull.percent}%
+                  </span>
+                  {activePulls.length > 1 && (
+                    <span className="rounded bg-primary/20 px-1 font-mono text-[9px] font-bold text-primary">
+                      +{activePulls.length - 1}
+                    </span>
+                  )}
+                </>
+              ) : recentErrorPull ? (
+                <>
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span className="max-w-[140px] truncate font-medium">
+                    Échec {recentErrorPull.model}
+                  </span>
+                </>
+              ) : recentCompletedPull ? (
+                <>
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="max-w-[150px] truncate font-medium">
+                    {recentCompletedPull.model} installé
+                  </span>
+                </>
+              ) : missingModels.length > 0 ? (
+                <>
+                  <Download className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline font-medium">
+                    {missingModels.length} modèle{missingModels.length > 1 ? 's' : ''} à installer
+                  </span>
+                  <span className="font-mono text-[10px] font-semibold sm:hidden">
+                    {missingModels.length}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Download className="h-3.5 w-3.5 shrink-0 text-on-surface-variant" />
+                  <span className="hidden lg:inline">Modèles</span>
+                  <span className="rounded bg-surface-container-high px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-on-surface">
+                    {installedCount}
+                  </span>
+                </>
+              )}
+            </button>
+
+            {pullsOpen && (
+              <div className="absolute left-0 top-full z-50 mt-2 w-80 overflow-hidden rounded-xl border border-outline-variant bg-surface-container-lowest shadow-2xl">
+                <div className="flex items-center justify-between border-b border-outline-variant bg-surface-container-low/70 px-3 py-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-on-surface">
+                    <Download className="h-3.5 w-3.5 text-primary" />
+                    <span>Installations de modèles</span>
+                  </div>
+                  <span className="font-mono text-[10px] text-on-surface-variant">
+                    {activePulls.length > 0
+                      ? `${activePulls.length} en cours`
+                      : `${installedCount} installé${installedCount > 1 ? 's' : ''}`}
+                  </span>
+                </div>
+
+                <div className="max-h-80 overflow-y-auto divide-y divide-outline-variant/40">
+                  {modelPulls.length > 0 ? (
+                    modelPulls.map((p) => {
+                      const isWorking = p.status === 'starting' || p.status === 'downloading';
+                      const isDone = p.status === 'completed';
+                      const isErr = p.status === 'error';
+                      return (
+                        <div key={p.model} className="space-y-1.5 px-3 py-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className="truncate font-mono text-[11px] font-semibold text-on-surface"
+                              title={p.model}
+                            >
+                              {p.model}
+                            </span>
+                            <span
+                              className={`shrink-0 font-mono text-[10px] font-bold tabular-nums ${
+                                isErr
+                                  ? 'text-error'
+                                  : isDone
+                                    ? 'text-success'
+                                    : 'text-primary'
+                              }`}
+                            >
+                              {isErr ? 'Erreur' : isDone ? '100 %' : `${p.percent} %`}
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-container-high">
+                            <div
+                              className={`h-full rounded-full transition-all duration-300 ${
+                                isErr
+                                  ? 'bg-error'
+                                  : isDone
+                                    ? 'bg-success'
+                                    : 'bg-primary'
+                              }`}
+                              style={{
+                                width: `${isWorking ? Math.max(4, p.percent) : 100}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] text-on-surface-variant">
+                            <span className="truncate">{p.error || p.stage}</span>
+                            {p.total_gb > 0 && (
+                              <span className="shrink-0 font-mono tabular-nums">
+                                {fmtFr(p.completed_gb)} / {fmtFr(p.total_gb)} Go
+                                {p.speed_mb_s > 0 ? ` · ${fmtFr(p.speed_mb_s)} Mo/s` : ''}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <div className="px-3 py-3 text-[11px] text-on-surface-variant">
+                      Aucune installation de modèle en cours.
+                    </div>
+                  )}
+
+                  {missingModels.length > 0 && (
+                    <div className="space-y-1.5 bg-amber-500/5 px-3 py-2.5">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-400">
+                        Modèles requis non installés ({missingModels.length})
+                      </div>
+                      {missingModels.map((m) => (
+                        <div key={m} className="flex items-center justify-between gap-2">
+                          <span className="truncate font-mono text-[11px] text-on-surface">
+                            {m}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={triggeringPull === m}
+                            onClick={() => handleQuickPull(m)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-primary/40 bg-primary/15 px-2 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary/25 disabled:opacity-50"
+                          >
+                            {triggeringPull === m ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Download className="h-3 w-3" />
+                            )}
+                            Installer
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {cluster?.models && cluster.models.length > 0 && (
+                    <div className="space-y-1 px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                        Installés dans Ollama ({cluster.models.length})
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {cluster.models.map((m) => (
+                          <span
+                            key={m.id}
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                              m.active
+                                ? 'border-success/30 bg-success/10 text-success'
+                                : 'border-outline-variant bg-surface-container text-on-surface-variant'
+                            }`}
+                          >
+                            {m.name}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
-          <span className="font-headline text-base font-bold tracking-tight text-on-surface">
-            Nexus
-          </span>
-          <span
-            title={cluster?.ollama_online ? 'Cluster en ligne' : 'Ollama hors ligne'}
-            className={`h-2 w-2 rounded-full ${cluster?.ollama_online ? 'bg-success' : 'bg-error'}`}
-          />
-        </Link>
+        </div>
 
         {/* Droite : Capacité RAM/VRAM | Stockage | Compte | Log | Paramètres | Exit */}
         <div className="flex items-center gap-3">
@@ -385,27 +653,76 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex h-[78vh] max-h-[680px] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface shadow-2xl"
+            className="flex h-[84vh] max-h-[780px] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface shadow-2xl"
           >
-            {/* En-tête : titre Log + recherche intégrée + fermeture */}
-            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-outline-variant bg-surface-container-low/60 px-4 py-2.5">
-              <div className="flex shrink-0 items-center gap-2">
-                <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-primary/30 bg-primary/10 text-primary">
-                  <FileText className="h-3.5 w-3.5" />
+            {/* En-tête : titre Log + onglets Audit / Flux & Chaînes IA + recherche intégrée + fermeture */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-outline-variant bg-surface-container-low/60 px-4 py-2.5">
+              <div className="flex shrink-0 items-center gap-3">
+                <div className="flex items-center gap-2">
+                  <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-primary/30 bg-primary/10 text-primary">
+                    <FileText className="h-3.5 w-3.5" />
+                  </div>
+                  <h2 className="font-headline text-sm font-bold tracking-tight">Log</h2>
                 </div>
-                <h2 className="font-headline text-sm font-bold tracking-tight">Log</h2>
-                <span className="rounded-full border border-outline-variant bg-surface-container px-2 py-0.5 font-mono text-[10px] text-on-surface-variant">
-                  {filteredLogs.length} / {logs.length}
-                </span>
+
+                {/* Onglets principaux du pop-up Log (Flux & Chaînes IA affiché par défaut) */}
+                <div className="inline-flex items-center rounded-lg border border-outline-variant bg-surface-container p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setLogsTab('traces')}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                      logsTab === 'traces'
+                        ? 'bg-primary text-on-primary shadow-sm'
+                        : 'text-on-surface-variant hover:text-on-surface'
+                    }`}
+                  >
+                    <Workflow className="h-3 w-3" />
+                    <span>Flux &amp; Chaînes IA</span>
+                    <span
+                      className={`rounded px-1 font-mono text-[10px] tabular-nums ${
+                        logsTab === 'traces'
+                          ? 'bg-white/20 text-on-primary'
+                          : 'bg-surface-container-high text-on-surface-variant'
+                      }`}
+                    >
+                      {promptTraces.length}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLogsTab('audit')}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                      logsTab === 'audit'
+                        ? 'bg-primary text-on-primary shadow-sm'
+                        : 'text-on-surface-variant hover:text-on-surface'
+                    }`}
+                  >
+                    <FileText className="h-3 w-3" />
+                    <span>Journal d&apos;audit</span>
+                    <span
+                      className={`rounded px-1 font-mono text-[10px] tabular-nums ${
+                        logsTab === 'audit'
+                          ? 'bg-white/20 text-on-primary'
+                          : 'bg-surface-container-high text-on-surface-variant'
+                      }`}
+                    >
+                      {logs.length}
+                    </span>
+                  </button>
+                </div>
               </div>
 
-              <div className="relative flex-1 max-w-md">
+              <div className="relative flex-1 min-w-[200px] max-w-md">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
                 <input
                   type="text"
                   value={logSearch}
                   onChange={(e) => setLogSearch(e.target.value)}
-                  placeholder="Filtrer par titre, contexte, opérateur ou HTTP..."
+                  placeholder={
+                    logsTab === 'traces'
+                      ? 'Filtrer par prompt, modèle, chaîne ou opérateur...'
+                      : 'Filtrer par titre, contexte, opérateur ou HTTP...'
+                  }
                   className="w-full rounded-md border border-outline-variant bg-surface-container-lowest py-1 pl-8 pr-7 text-xs text-on-surface placeholder:text-on-surface-variant/70 outline-none transition focus:border-primary"
                 />
                 {logSearch && (
@@ -430,6 +747,10 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               </button>
             </div>
 
+            {logsTab === 'traces' ? (
+              <PromptTracesTab traces={promptTraces} search={logSearch} />
+            ) : (
+              <>
             {/* Barre de filtres */}
             <div className="shrink-0 border-b border-outline-variant bg-surface-container-low/30 px-4 py-2">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -552,6 +873,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 })
               )}
             </div>
+              </>
+            )}
           </div>
         </div>
       )}
