@@ -512,6 +512,14 @@ export interface ModelPullProgress {
   finished_at?: number | null;
 }
 
+export interface NexusActivityState {
+  state: 'offline' | 'active' | 'replied' | 'error' | 'idle';
+  label: string;
+  detail: string;
+  active_count: number;
+  elapsed_ms: number;
+}
+
 export interface ClusterStatus {
   ollama_online: boolean;
   ollama_url: string;
@@ -541,6 +549,7 @@ export interface ClusterStatus {
   gpus: ClusterGpuInfo[];
   models: ClusterModel[];
   model_pulls?: ModelPullProgress[];
+  nexus_activity?: NexusActivityState;
   network?: ClusterNetworkInfo;
   resources?: ClusterResources;
   onboarding?: ClusterOnboarding;

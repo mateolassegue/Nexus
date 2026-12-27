@@ -39,9 +39,13 @@ from app.services.boss_router import (
 from app.services.chain_runner import execute_chain_real
 from app.services.local_rag import search_tenant_documents
 from app.services.prompt_trace import (
+    abort_live_trace,
     build_steps_from_chain_result,
+    finish_live_trace,
     make_trace_step,
     record_prompt_trace,
+    start_live_trace,
+    update_live_trace,
 )
 from app.services.resource_manager import (
     evaluate_resources,
@@ -747,6 +751,29 @@ def _live_orchestrated_sse_response(
             first_role_sent = True
             return _sse_chunk(cid, created, model_label or cur_model, content=txt, role=r_val)
 
+        live_tid = start_live_trace(
+            tenant_id=tenant_id,
+            actor_email=f"api:{key_label}",
+            source="inbound_api",
+            prompt_text=prompt,
+            chain_name="Orchestrateur Nexus (en cours…)",
+            route_type="boss_direct",
+            tier_id=active_tier_id,
+            initial_steps=[
+                make_trace_step(
+                    index=0,
+                    node_id="boss-router",
+                    label="Boss Orchestrateur",
+                    role="boss",
+                    model=(get_configured_orchestrator() or req_model_raw or "nexus"),
+                    status="running",
+                    input_message=prompt,
+                    output_message="Analyse et routage de la demande en cours...",
+                    handoff_label="Routage...",
+                )
+            ],
+        )
+        live_finished = False
         try:
             # 1. Accusé immédiat à t = 0 ms + synchronisation mémoire utilisateur sur tout l'historique
             yield emit_status("🧭 **Orchestrateur Nexus** — Analyse de votre demande...\n")
@@ -829,8 +856,33 @@ def _live_orchestrated_sse_response(
                             f"→ **{resolved_ag['name']}** (`{used_model}`)\n",
                             model_label_out,
                         )
+                        update_live_trace(
+                            live_tid,
+                            chain_id=eco_agent["key"],
+                            chain_name=f"Boss → {resolved_ag['name']}",
+                            route_type="boss_to_agent",
+                            upsert_step=make_trace_step(
+                                index=0,
+                                node_id="boss-router",
+                                label="Boss Orchestrateur",
+                                role="boss",
+                                model=str(boss_decision.get("boss_model") or ""),
+                                latency_ms=int(boss_decision.get("routing_ms") or 0),
+                                status="ok",
+                                input_message=prompt,
+                                output_message=f"Délégation vers {resolved_ag['name']} ({used_model})\nMotif : {boss_decision.get('reason') or 'routage sémantique'}",
+                                handoff_label=f"→ {resolved_ag['name']}",
+                            ),
+                        )
                     else:
                         yield emit_status(f"🎯 **Agent sélectionné** — **{resolved_ag['name']}** (`{used_model}`)\n", model_label_out)
+                        update_live_trace(
+                            live_tid,
+                            chain_id=eco_agent["key"],
+                            chain_name=resolved_ag["name"],
+                            route_type="agent_direct",
+                            steps=[],
+                        )
 
                     # Recherche Web temps réel si l'agent est `agent-web-search`
                     web_ctx = ""
@@ -838,6 +890,20 @@ def _live_orchestrated_sse_response(
                     web_summary = ""
                     if eco_agent["key"] == "agent-web-search":
                         yield emit_status("🌐 **Recherche Web temps réel** — Interrogation des sources en direct...\n", model_label_out)
+                        update_live_trace(
+                            live_tid,
+                            upsert_step=make_trace_step(
+                                index=1,
+                                node_id="web-search",
+                                label="Recherche Web temps réel",
+                                role="web_search",
+                                model="web-live",
+                                status="running",
+                                input_message=effective_prompt,
+                                output_message="Interrogation des sources web en cours...",
+                                handoff_label="Web en cours",
+                            ),
+                        )
                         web_t0 = time.perf_counter()
                         try:
                             mem_city = get_remembered_city(tenant_id) or "Paris"
@@ -848,6 +914,21 @@ def _live_orchestrated_sse_response(
                         except Exception:
                             yield emit_status("   • Recherche web indisponible (repli hors-ligne)\n", model_label_out)
                         web_ms = int((time.perf_counter() - web_t0) * 1000)
+                        update_live_trace(
+                            live_tid,
+                            upsert_step=make_trace_step(
+                                index=1,
+                                node_id="web-search",
+                                label="Recherche Web temps réel",
+                                role="web_search",
+                                model="web-live",
+                                latency_ms=web_ms,
+                                status="ok",
+                                input_message=effective_prompt,
+                                output_message=web_ctx or "Aucune donnée web récupérée.",
+                                handoff_label=web_summary or "Contexte web transmis",
+                            ),
+                        )
 
                     # RAG documentaire réel si activé
                     rag_ctx = ""
@@ -856,6 +937,20 @@ def _live_orchestrated_sse_response(
                     rag_model_used = "bge-m3"
                     if resolved_ag["use_rag"] and "source :" not in prompt.lower() and "sources officielles" not in prompt.lower():
                         yield emit_status("📚 **Salle d'archives (`bge-m3`)** — Recherche dans les documents internes...\n", model_label_out)
+                        update_live_trace(
+                            live_tid,
+                            upsert_step=make_trace_step(
+                                index=2,
+                                node_id="rag-search",
+                                label="Salle d'archives (RAG)",
+                                role="rag",
+                                model="bge-m3",
+                                status="running",
+                                input_message=prompt,
+                                output_message="Recherche vectorielle en cours...",
+                                handoff_label="RAG en cours",
+                            ),
+                        )
                         rag_t0 = time.perf_counter()
                         try:
                             with SessionLocal() as sdb:
@@ -873,6 +968,21 @@ def _live_orchestrated_sse_response(
                         except Exception:
                             pass
                         rag_ms = int((time.perf_counter() - rag_t0) * 1000)
+                        update_live_trace(
+                            live_tid,
+                            upsert_step=make_trace_step(
+                                index=2,
+                                node_id="rag-search",
+                                label="Salle d'archives (RAG)",
+                                role="rag",
+                                model=rag_model_used,
+                                latency_ms=rag_ms,
+                                status="ok",
+                                input_message=prompt,
+                                output_message=rag_ctx or "Aucun extrait pertinent trouvé.",
+                                handoff_label=f"{rag_hits_count} extrait(s) RAG",
+                            ),
+                        )
 
                     sys_p = resolved_ag["system_prompt"] + mem_block + client_sys_ctx
                     if web_ctx:
@@ -928,6 +1038,25 @@ def _live_orchestrated_sse_response(
                     full_content = ""
 
                     # Acquisition du bail VRAM avec heartbeat live si une autre requête lourde occupe le GPU
+                    agent_live_in = prompt
+                    if web_ctx:
+                        agent_live_in += f"\n\n[Contexte Web transmis]\n{web_ctx[:1500]}"
+                    if rag_ctx:
+                        agent_live_in += f"\n\n[Extraits RAG transmis]\n{rag_ctx[:1500]}"
+                    update_live_trace(
+                        live_tid,
+                        upsert_step=make_trace_step(
+                            index=3,
+                            node_id=eco_agent["key"],
+                            label=resolved_ag["name"],
+                            role="agent",
+                            model=used_model,
+                            status="running",
+                            input_message=agent_live_in,
+                            output_message=f"Génération en direct par {used_model}...",
+                            handoff_label="Génération...",
+                        ),
+                    )
                     lease_ctx = vram_coordinator.acquire(used_model, boss_now)
                     lease_t0 = time.perf_counter()
                     enter_task = asyncio.create_task(lease_ctx.__aenter__())
@@ -1156,22 +1285,19 @@ def _live_orchestrated_sse_response(
                             latency_ms=latency_ms,
                             detail=f"agent={eco_agent['key']}, model={used_model}, tier={active_tier_id}, stream=live",
                         )
-                        record_prompt_trace(
+                        finish_live_trace(
                             sdb,
-                            tenant_id=tenant_id,
-                            actor_email=f"api:{key_label}",
-                            source="inbound_api",
-                            prompt_text=prompt,
+                            live_tid,
                             final_output=full_content,
                             steps=trace_steps_a,
                             chain_id=eco_agent["key"],
                             chain_name=f"Boss → {resolved_ag['name']}" if boss_decision else resolved_ag["name"],
                             route_type="boss_to_agent" if boss_decision else "agent_direct",
-                            tier_id=active_tier_id,
                             status="completed",
                             total_latency_ms=latency_ms,
                             total_tokens=tok_in + tok_out,
                         )
+                        live_finished = True
 
                     yield _sse_chunk(
                         cid,
@@ -1214,6 +1340,33 @@ def _live_orchestrated_sse_response(
                     f"🔗 **Chaîne multi-agents** « {matched_chain_name or matched_chain_id} » — Lancement des étapes...\n",
                     chain_label,
                 )
+                if boss_decision:
+                    update_live_trace(
+                        live_tid,
+                        chain_id=matched_chain_id,
+                        chain_name=matched_chain_name or matched_chain_id,
+                        route_type="multi_agent_chain",
+                        upsert_step=make_trace_step(
+                            index=0,
+                            node_id="boss-router",
+                            label="Boss Orchestrateur",
+                            role="boss",
+                            model=str(boss_decision.get("boss_model") or ""),
+                            latency_ms=int(boss_decision.get("routing_ms") or 0),
+                            status="ok",
+                            input_message=prompt,
+                            output_message=f"Route choisie : {matched_chain_name or matched_chain_id}\nMotif : {boss_decision.get('reason') or 'chaîne multi-agents'}",
+                            handoff_label=f"→ {matched_chain_name or matched_chain_id}",
+                        ),
+                    )
+                else:
+                    update_live_trace(
+                        live_tid,
+                        chain_id=matched_chain_id,
+                        chain_name=matched_chain_name or matched_chain_id,
+                        route_type="multi_agent_chain",
+                        steps=[],
+                    )
                 boss_ref = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
 
                 async def _run_chain_bg() -> Dict[str, Any]:
@@ -1222,7 +1375,13 @@ def _live_orchestrated_sse_response(
                         if not ch_obj:
                             return {"final_output": "Chaîne introuvable.", "total_tokens": 0}
                         async with vram_coordinator.acquire(ch_obj.id, boss_ref, force_exclusive=True):
-                            return await execute_chain_real(db=sdb, chain=ch_obj, user_input=prompt, max_tokens=eff_max_tokens)
+                            return await execute_chain_real(
+                                db=sdb,
+                                chain=ch_obj,
+                                user_input=prompt,
+                                max_tokens=eff_max_tokens,
+                                live_trace_id=live_tid,
+                            )
 
                 ch_t0 = time.perf_counter()
                 ch_task = asyncio.create_task(_run_chain_bg())
@@ -1249,22 +1408,19 @@ def _live_orchestrated_sse_response(
                         boss_decision=boss_decision,
                         chain_name=matched_chain_name or matched_chain_id,
                     )
-                    record_prompt_trace(
+                    finish_live_trace(
                         sdb,
-                        tenant_id=tenant_id,
-                        actor_email=f"api:{key_label}",
-                        source="inbound_api",
-                        prompt_text=prompt,
+                        live_tid,
                         final_output=out_txt,
                         steps=ch_steps,
                         chain_id=matched_chain_id,
                         chain_name=matched_chain_name or matched_chain_id,
                         route_type="multi_agent_chain",
-                        tier_id=active_tier_id,
                         status=str(res_ch.get("run_status") or "completed"),
                         total_latency_ms=ch_latency_ms,
                         total_tokens=tot_tok,
                     )
+                    live_finished = True
                 yield emit_status(f"✅ **Chaîne terminée** ({tot_tok} tokens)\n", chain_label)
                 yield emit_content(out_txt, chain_label)
                 yield _sse_chunk(
@@ -1293,8 +1449,33 @@ def _live_orchestrated_sse_response(
                     f"🎯 **Décision Boss** (`{used_model}` · {boss_decision['routing_ms']} ms) — Réponse directe en cours...\n",
                     used_model,
                 )
+                update_live_trace(
+                    live_tid,
+                    chain_id="direct",
+                    chain_name=f"Boss Direct ({used_model})",
+                    route_type="boss_direct",
+                    upsert_step=make_trace_step(
+                        index=0,
+                        node_id="boss-router",
+                        label="Boss Orchestrateur",
+                        role="boss",
+                        model=str(boss_decision.get("boss_model") or used_model),
+                        latency_ms=int(boss_decision.get("routing_ms") or 0),
+                        status="ok",
+                        input_message=prompt,
+                        output_message=f"Traitement direct par le Boss ({used_model})\nMotif : {boss_decision.get('reason') or 'réponse directe'}",
+                        handoff_label="Traitement direct",
+                    ),
+                )
             else:
                 yield emit_status(f"⚡ **Modèle `{used_model}`** — Génération en direct...\n", used_model)
+                update_live_trace(
+                    live_tid,
+                    chain_id="direct",
+                    chain_name=f"Boss Direct ({used_model})",
+                    route_type="boss_direct",
+                    steps=[],
+                )
 
             # RAG léger si pertinent
             rag_ctx = ""
@@ -1340,6 +1521,20 @@ def _live_orchestrated_sse_response(
             direct_tok_out = 0
             direct_eval_ns = 0
             direct_t0 = time.perf_counter()
+            update_live_trace(
+                live_tid,
+                upsert_step=make_trace_step(
+                    index=2,
+                    node_id="boss-direct",
+                    label="Réponse Directe Nexus",
+                    role="agent",
+                    model=used_model,
+                    status="running",
+                    input_message=f"{prompt}\n\n[Extraits RAG]\n{rag_ctx[:1500]}" if rag_ctx else prompt,
+                    output_message=f"Génération en direct par {used_model}...",
+                    handoff_label="Génération...",
+                ),
+            )
             async with vram_coordinator.acquire(used_model, boss_ref):
                 async with httpx.AsyncClient(timeout=180.0, verify=False, trust_env=False) as client:
                     async with client.stream(
@@ -1426,30 +1621,38 @@ def _live_orchestrated_sse_response(
                 )
             )
             with SessionLocal() as sdb:
-                record_prompt_trace(
+                finish_live_trace(
                     sdb,
-                    tenant_id=tenant_id,
-                    actor_email=f"api:{key_label}",
-                    source="inbound_api",
-                    prompt_text=prompt,
+                    live_tid,
                     final_output=direct_full,
                     steps=steps_c,
                     chain_id="direct",
                     chain_name=f"Boss Direct ({used_model})",
                     route_type="boss_direct",
-                    tier_id=active_tier_id,
                     status="completed",
                     total_latency_ms=direct_total_ms,
                     total_tokens=direct_tok_in + direct_tok_out,
                 )
+                live_finished = True
 
             yield _sse_chunk(cid, created, used_model, finish_reason="stop")
             yield "data: [DONE]\n\n"
         except Exception as exc:
+            with SessionLocal() as sdb:
+                finish_live_trace(
+                    sdb,
+                    live_tid,
+                    final_output=f"Erreur : {type(exc).__name__}",
+                    status="failed",
+                )
+                live_finished = True
             yield emit_status(f"⚠️ Erreur orchestrateur : {type(exc).__name__}\n")
             yield emit_content(f"Une erreur est survenue lors du traitement ({type(exc).__name__}).")
             yield _sse_chunk(cid, created, cur_model, finish_reason="stop")
             yield "data: [DONE]\n\n"
+        finally:
+            if not live_finished:
+                abort_live_trace(live_tid)
 
     return StreamingResponse(
         _gen(),
@@ -1523,6 +1726,32 @@ async def openai_chat_completions(
                 payload.response_format and payload.response_format.get("type") == "json_object"
             ),
             t0=t0,
+        )
+
+    # Trace « en cours » pour les appels non-streaming (API test chat, curl, VS Code, n8n...)
+    sync_live_tid: Optional[str] = None
+    if not is_meta_task:
+        sync_live_tid = start_live_trace(
+            tenant_id=key_obj.tenant_id,
+            actor_email=f"api:{key_obj.label}",
+            source="inbound_api",
+            prompt_text=prompt,
+            chain_name="Orchestrateur Nexus (en cours…)",
+            route_type="boss_direct",
+            tier_id=active_tier_id,
+            initial_steps=[
+                make_trace_step(
+                    index=0,
+                    node_id="boss-router",
+                    label="Boss Orchestrateur",
+                    role="boss",
+                    model=(get_configured_orchestrator() or req_model_raw or "nexus"),
+                    status="running",
+                    input_message=prompt,
+                    output_message="Analyse de la demande en cours...",
+                    handoff_label="Routage...",
+                )
+            ],
         )
 
     if req_model_low in ("", "nexus", "nexus-auto", "auto", "boss") and not has_tool_results:
@@ -1732,18 +1961,14 @@ async def openai_chat_completions(
                 handoff_label=f"{len(tool_calls)} appel(s) d'outil" if tool_calls else "Réponse finale",
             )
         )
-        record_prompt_trace(
+        finish_live_trace(
             db,
-            tenant_id=key_obj.tenant_id,
-            actor_email=f"api:{key_obj.label}",
-            source="inbound_api",
-            prompt_text=prompt,
+            sync_live_tid,
             final_output=tool_out_txt,
             steps=tool_steps,
             chain_id=routed_agent_key or "tool_calling",
             chain_name=f"Tool Calling → {routed_agent_key or used_model}",
             route_type="tool_calling",
-            tier_id=active_tier_id,
             status="completed",
             total_latency_ms=latency_ms,
             total_tokens=tok_in + tok_out,
@@ -1864,6 +2089,43 @@ async def openai_chat_completions(
 
                 # Concurrence adaptée au matériel : partagée si Boss + spécialiste tiennent en VRAM,
                 # relais exclusif propre uniquement si la VRAM GPU l'impose (ex. 32B sur 24 Go).
+                if sync_live_tid:
+                    m2_live_steps: List[Dict[str, Any]] = []
+                    if boss_decision:
+                        m2_live_steps.append(
+                            make_trace_step(
+                                index=0,
+                                node_id="boss-router",
+                                label="Boss Orchestrateur",
+                                role="boss",
+                                model=str(boss_decision.get("boss_model") or ""),
+                                latency_ms=int(boss_decision.get("routing_ms") or 0),
+                                status="ok",
+                                input_message=prompt,
+                                output_message=f"Délégation → {resolved_ag['name']} ({used_model})",
+                                handoff_label=f"→ {resolved_ag['name']}",
+                            )
+                        )
+                    m2_live_steps.append(
+                        make_trace_step(
+                            index=len(m2_live_steps),
+                            node_id=eco_agent_direct["key"],
+                            label=resolved_ag["name"],
+                            role="agent",
+                            model=used_model,
+                            status="running",
+                            input_message=prompt,
+                            output_message=f"Génération en cours par {used_model}...",
+                            handoff_label="Génération...",
+                        )
+                    )
+                    update_live_trace(
+                        sync_live_tid,
+                        chain_id=eco_agent_direct["key"],
+                        chain_name=f"Boss → {resolved_ag['name']}" if boss_decision else resolved_ag["name"],
+                        route_type="boss_to_agent" if boss_decision else "agent_direct",
+                        steps=m2_live_steps,
+                    )
                 async with vram_coordinator.acquire(used_model, boss_now):
                     r = await client.post("http://127.0.0.1:11434/api/chat", json=chat_req)
                     if r.status_code != 200:
@@ -1894,10 +2156,13 @@ async def openai_chat_completions(
                                 if fixed and check_python_syntax(fixed)[0]:
                                     content = fixed
         except HTTPException:
+            abort_live_trace(sync_live_tid)
             raise
         except httpx.TimeoutException:
+            abort_live_trace(sync_live_tid)
             raise HTTPException(status_code=504, detail=f"Timeout Ollama sur {used_model} (>420s).")
         except Exception as exc:
+            abort_live_trace(sync_live_tid)
             raise HTTPException(status_code=503, detail=f"Erreur moteur local ({type(exc).__name__}).")
 
         # Garde-fous déterministes des skills (TVA finance, SKU ERP, JSON strict)
@@ -1994,18 +2259,14 @@ async def openai_chat_completions(
                 handoff_label="Réponse finale",
             )
         )
-        record_prompt_trace(
+        finish_live_trace(
             db,
-            tenant_id=key_obj.tenant_id,
-            actor_email=f"api:{key_obj.label}",
-            source="inbound_api",
-            prompt_text=prompt,
+            sync_live_tid,
             final_output=content,
             steps=m2_steps,
             chain_id=eco_agent_direct["key"],
             chain_name=f"Boss → {resolved_ag['name']}" if boss_decision else resolved_ag["name"],
             route_type="boss_to_agent" if boss_decision else "agent_direct",
-            tier_id=tier_id,
             status="completed",
             total_latency_ms=latency_ms,
             total_tokens=tok_in + tok_out,
@@ -2162,12 +2423,9 @@ async def openai_chat_completions(
             latency_ms=latency_ms,
             detail=f"Fast-Path /v1/chat/completions ({tok} tokens)",
         )
-        record_prompt_trace(
+        finish_live_trace(
             db,
-            tenant_id=key_obj.tenant_id,
-            actor_email=f"api:{key_obj.label}",
-            source="inbound_api",
-            prompt_text=prompt,
+            sync_live_tid,
             final_output=reply_text,
             steps=[
                 make_trace_step(
@@ -2186,7 +2444,6 @@ async def openai_chat_completions(
             chain_id="fast-path",
             chain_name=f"Fast-Path ({fast_model})",
             route_type="fast_path",
-            tier_id=active_tier_id,
             status="completed",
             total_latency_ms=latency_ms,
             total_tokens=tok,
@@ -2251,12 +2508,38 @@ async def openai_chat_completions(
         enriched_prompt = (
             f"{prompt}\n\nContexte Salle d'archives :\n{rag_ctx}" if rag_ctx else prompt
         )
+        if sync_live_tid:
+            update_live_trace(
+                sync_live_tid,
+                chain_id=matched_chain.id,
+                chain_name=matched_chain.name,
+                route_type="multi_agent_chain",
+                steps=(
+                    [
+                        make_trace_step(
+                            index=0,
+                            node_id="boss-router",
+                            label="Boss Orchestrateur",
+                            role="boss",
+                            model=str(boss_decision.get("boss_model") or ""),
+                            latency_ms=int(boss_decision.get("routing_ms") or 0),
+                            status="ok",
+                            input_message=prompt,
+                            output_message=f"Route choisie : {matched_chain.name}",
+                            handoff_label=f"→ {matched_chain.name}",
+                        )
+                    ]
+                    if boss_decision
+                    else []
+                ),
+            )
         async with vram_coordinator.acquire(matched_chain.id, boss_ref_ch, force_exclusive=True):
             result = await execute_chain_real(
                 db=db,
                 chain=matched_chain,
                 user_input=enriched_prompt,
                 max_tokens=eff_max_tokens,
+                live_trace_id=sync_live_tid,
             )
         content = result.get("final_output") or ""
         total_tokens = int(result.get("total_tokens") or 0)
@@ -2407,18 +2690,14 @@ async def openai_chat_completions(
             boss_decision=boss_decision,
             chain_name=matched_chain.name,
         )
-        record_prompt_trace(
+        finish_live_trace(
             db,
-            tenant_id=key_obj.tenant_id,
-            actor_email=f"api:{key_obj.label}",
-            source="inbound_api",
-            prompt_text=prompt,
+            sync_live_tid,
             final_output=content,
             steps=m3_steps,
             chain_id=matched_chain.id,
             chain_name=matched_chain.name,
             route_type="multi_agent_chain",
-            tier_id=active_tier_id,
             status="completed" if ok_status else "failed",
             total_latency_ms=latency_ms,
             total_tokens=total_tokens,
@@ -2471,22 +2750,20 @@ async def openai_chat_completions(
                 handoff_label="Réponse finale",
             )
         )
-        record_prompt_trace(
+        finish_live_trace(
             db,
-            tenant_id=key_obj.tenant_id,
-            actor_email=f"api:{key_obj.label}",
-            source="inbound_api",
-            prompt_text=prompt,
+            sync_live_tid,
             final_output=content,
             steps=m3_direct_steps,
             chain_id="direct",
             chain_name=f"Boss Direct ({used_model})",
             route_type="boss_direct",
-            tier_id=active_tier_id,
             status="completed" if ok_status else "failed",
             total_latency_ms=latency_ms,
             total_tokens=total_tokens,
         )
+    else:
+        abort_live_trace(sync_live_tid)
 
     resp_final: Dict[str, Any] = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",

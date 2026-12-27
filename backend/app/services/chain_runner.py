@@ -13,7 +13,7 @@ from collections import deque
 import copy
 from datetime import datetime, timezone
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import httpx
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,7 @@ from app.security import decrypt_secret
 from app.services.ai_connector import validate_connector_url
 from app.services.diagnostics import recompute_chain_health, record_incident, resolve_node_incidents
 from app.services.local_rag import search_tenant_documents
+from app.services.prompt_trace import make_trace_step, update_live_trace
 from app.services.resource_manager import estimate_model_size_gb, get_configured_orchestrator
 from app.services.skill_guardrails import apply_skill_guardrails, check_python_syntax, strip_think_tags
 from app.services.ws_manager import ws_manager
@@ -120,6 +121,7 @@ async def execute_chain_real(
     chain: AgentChain,
     user_input: str,
     max_tokens: int = 512,
+    live_trace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     tenant = db.query(Tenant).filter(Tenant.id == chain.tenant_id).first()
     if not tenant:
@@ -182,6 +184,21 @@ async def execute_chain_real(
             continue
 
         if ntype == "rag":
+            if live_trace_id:
+                update_live_trace(
+                    live_trace_id,
+                    upsert_step=make_trace_step(
+                        index=len(step_traces),
+                        node_id=nid,
+                        label=label,
+                        role="rag",
+                        model="bge-m3",
+                        status="running",
+                        input_message=user_input,
+                        output_message="Recherche documentaire en cours...",
+                        handoff_label="RAG en cours",
+                    ),
+                )
             try:
                 rag_res = await search_tenant_documents(tenant, user_input, top_k=3)
                 dur = int((time.perf_counter() - started) * 1000)
@@ -234,6 +251,22 @@ async def execute_chain_real(
                     "output_message": snippets or f"Aucun extrait pertinent trouvé ({dur} ms).",
                     "preview": f"{len(hits)} passage(s) trouvé(s) via {rag_res.get('model')} ({dur} ms).",
                 })
+                if live_trace_id:
+                    update_live_trace(
+                        live_trace_id,
+                        upsert_step=make_trace_step(
+                            index=len(step_traces),
+                            node_id=nid,
+                            label=label,
+                            role="rag",
+                            model=str(rag_res.get("model") or "bge-m3"),
+                            latency_ms=dur,
+                            status="ok",
+                            input_message=user_input,
+                            output_message=snippets or f"Aucun extrait pertinent trouvé ({dur} ms).",
+                            handoff_label=f"{len(hits)} extrait(s) RAG" if hits else "Aucun extrait RAG",
+                        ),
+                    )
                 # Relais VRAM : libère immédiatement le modèle d'embedding après la recherche RAG
                 rag_mdl = (rag_res.get("model") or "").strip()
                 if rag_mdl and rag_mdl not in initially_loaded and not _is_active_boss(rag_mdl):
@@ -387,6 +420,21 @@ async def execute_chain_real(
             vram_swaps.append({"step": label, "model": model_name, "action": "loaded_for_step"})
 
         try:
+            if live_trace_id:
+                update_live_trace(
+                    live_trace_id,
+                    upsert_step=make_trace_step(
+                        index=len(step_traces),
+                        node_id=nid,
+                        label=label,
+                        role="tool" if ntype == "tool" else "agent",
+                        model=model_name,
+                        status="running",
+                        input_message=user_payload_content,
+                        output_message=f"Génération en cours via {model_name}...",
+                        handoff_label="En cours...",
+                    ),
+                )
             await ws_manager.broadcast_tenant(
                 chain.tenant_id,
                 {"type": "model_busy", "model": model_name, "chain_id": chain.id, "label": label},
@@ -561,6 +609,27 @@ async def execute_chain_real(
                 "input_message": user_payload_content,
                 "output": reply_text,
             })
+            if live_trace_id:
+                update_live_trace(
+                    live_trace_id,
+                    upsert_step=make_trace_step(
+                        index=len(step_traces),
+                        node_id=nid,
+                        label=label,
+                        role="tool" if ntype == "tool" else "agent",
+                        model=model_name,
+                        latency_ms=dur,
+                        tokens_in=tok_in,
+                        tokens_out=tok_out,
+                        tokens_per_sec=tps,
+                        status="ok",
+                        input_message=user_payload_content,
+                        output_message=reply_text,
+                        handoff_label=f"Sortie de {label}",
+                    ),
+                    final_output=reply_text,
+                    total_tokens=total_tokens_run,
+                )
 
             # Relais VRAM Multi-Agents : décharge immédiatement ce spécialiste si l'étape suivante utilise un autre modèle
             if conn.connector_type == "ollama" or "11434" in url:

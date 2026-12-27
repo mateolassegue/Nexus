@@ -12,6 +12,7 @@ from app.security import get_current_user, log_audit, resolve_effective_tenant_i
 from app.services.ai_connector import test_embedding_endpoint
 from pydantic import BaseModel, Field
 from app.services.local_rag import get_local_index_stats, index_tenant_documents, search_tenant_documents
+from app.services.prompt_trace import list_live_traces
 from app.services.rag_service import DEFAULT_EMBEDDING_INFO, check_qdrant_status
 
 
@@ -166,7 +167,7 @@ def get_audit_logs(
     ]
 
 
-@router.get("/prompt-traces", summary="Traces graphiques d'exécution par prompt (modèles, durées, chaîne et messages intermédiaires)")
+@router.get("/prompt-traces", summary="Traces graphiques d'exécution par prompt (en cours + terminés)")
 def get_prompt_traces(
     tenant_id: Optional[str] = Query(default=None),
     limit: int = Query(default=40, ge=1, le=120),
@@ -175,9 +176,11 @@ def get_prompt_traces(
 ):
     query = db.query(PromptTrace)
     if user.role == "admin_plateforme" and not tenant_id:
+        live = list_live_traces(tenant_id=None)
         traces = query.order_by(PromptTrace.created_at.desc()).limit(limit).all()
     else:
         eff_tid = resolve_effective_tenant_id(user, tenant_id)
+        live = list_live_traces(tenant_id=eff_tid)
         traces = (
             query.filter(PromptTrace.tenant_id == eff_tid)
             .order_by(PromptTrace.created_at.desc())
@@ -185,7 +188,8 @@ def get_prompt_traces(
             .all()
         )
 
-    return [
+    live_ids = {t["id"] for t in live}
+    persisted = [
         {
             "id": t.id,
             "tenant_id": t.tenant_id,
@@ -205,4 +209,6 @@ def get_prompt_traces(
             "created_at": t.created_at.isoformat() if t.created_at else None,
         }
         for t in traces
+        if t.id not in live_ids
     ]
+    return (live + persisted)[:limit]

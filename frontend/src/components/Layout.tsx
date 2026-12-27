@@ -189,6 +189,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     [modelPulls],
   );
   const hasActivePulls = activePulls.length > 0;
+  const nexusActivity = cluster?.nexus_activity;
+  const isNexusBusy = nexusActivity?.state === 'active' || nexusActivity?.state === 'replied';
 
   const fetchCluster = () => {
     apiFetch<ClusterStatus>('/api/cluster/status').then(setCluster).catch(() => {});
@@ -196,10 +198,10 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
   useEffect(() => {
     fetchCluster();
-    const intervalMs = hasActivePulls || pullsOpen ? 1500 : 6000;
+    const intervalMs = hasActivePulls || pullsOpen || isNexusBusy ? 1500 : 3000;
     const timer = setInterval(fetchCluster, intervalMs);
     return () => clearInterval(timer);
-  }, [hasActivePulls, pullsOpen]);
+  }, [hasActivePulls, pullsOpen, isNexusBusy]);
 
   useEffect(() => {
     if (!pullsOpen) return;
@@ -251,18 +253,24 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     await fetchLogs();
   };
 
+  const runningTracesCount = useMemo(
+    () => promptTraces.filter((t) => t.status === 'running').length,
+    [promptTraces],
+  );
+
   useEffect(() => {
     if (!logsOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setLogsOpen(false);
     };
     window.addEventListener('keydown', onKeyDown);
-    const timer = setInterval(fetchLogs, 3000);
+    const pollMs = logsTab === 'traces' || runningTracesCount > 0 ? 1000 : 3000;
+    const timer = setInterval(fetchLogs, pollMs);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       clearInterval(timer);
     };
-  }, [logsOpen, activeTenantId]);
+  }, [logsOpen, logsTab, runningTracesCount, activeTenantId]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<LogCategory, number> = {
@@ -329,11 +337,64 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             <span className="font-headline text-base font-bold tracking-tight text-on-surface">
               Nexus
             </span>
-            <span
-              title={cluster?.ollama_online ? 'Cluster en ligne' : 'Ollama hors ligne'}
-              className={`h-2 w-2 rounded-full ${cluster?.ollama_online ? 'bg-success' : 'bg-error'}`}
-            />
           </Link>
+
+          {/* État temps réel de Nexus : Inactif | Actif | Répondu | Erreur | Hors ligne */}
+          {(() => {
+            const act = nexusActivity || {
+              state: cluster?.ollama_online ? 'idle' : 'offline',
+              label: cluster?.ollama_online ? 'Inactif' : 'Hors ligne',
+              detail: cluster?.ollama_online ? 'Prêt à recevoir un prompt' : 'Ollama non détecté',
+              active_count: 0,
+              elapsed_ms: 0,
+            };
+            const durLabel =
+              act.elapsed_ms >= 1000
+                ? `${(act.elapsed_ms / 1000).toFixed(1).replace('.', ',')} s`
+                : act.elapsed_ms > 0
+                  ? `${act.elapsed_ms} ms`
+                  : '';
+            const pillStyle =
+              act.state === 'active'
+                ? 'border-primary/50 bg-primary/15 text-primary shadow-sm'
+                : act.state === 'replied'
+                  ? 'border-success/40 bg-success/12 text-success'
+                  : act.state === 'error' || act.state === 'offline'
+                    ? 'border-error/40 bg-error/10 text-error'
+                    : 'border-outline-variant bg-surface-container-low text-on-surface-variant hover:text-on-surface';
+            return (
+              <button
+                type="button"
+                onClick={openLogs}
+                title={`État Nexus : ${act.label}${act.detail ? ` — ${act.detail}` : ''} (cliquer pour ouvrir les flux)`}
+                className={`inline-flex max-w-[230px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${pillStyle}`}
+              >
+                {act.state === 'active' ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                ) : act.state === 'replied' ? (
+                  <CheckCircle2 className="h-3 w-3 shrink-0" />
+                ) : act.state === 'error' || act.state === 'offline' ? (
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-error" />
+                ) : (
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-success/80" />
+                )}
+                <span className="shrink-0">
+                  {act.label}
+                  {act.state === 'active' && act.active_count > 1 ? ` (${act.active_count})` : ''}
+                </span>
+                {act.state === 'active' && act.detail && (
+                  <span className="hidden truncate font-normal opacity-85 xl:inline">
+                    · {act.detail}
+                  </span>
+                )}
+                {(act.state === 'active' || act.state === 'replied') && durLabel && (
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums opacity-85">
+                    {durLabel}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
 
           <div className="hidden h-5 w-px bg-outline-variant sm:block" />
 

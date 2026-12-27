@@ -11,6 +11,7 @@ import {
   Database,
   GitBranch,
   Globe,
+  Loader2,
   MessageSquare,
   Send,
   Sparkles,
@@ -259,12 +260,17 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
           const rtMeta = routeTypeMeta(tr.route_type);
           const sumStepsMs = steps.reduce((acc, s) => acc + Math.max(0, s.latency_ms || 0), 0);
           const timelineDenom = Math.max(1, sumStepsMs, tr.total_latency_ms || 0);
+          const isRunning = tr.status === 'running';
           const isOk = tr.status === 'completed';
 
           return (
             <article
               key={tr.id}
-              className="overflow-hidden rounded-xl border border-outline-variant bg-surface-container-low/25 shadow-sm"
+              className={`overflow-hidden rounded-xl border shadow-sm transition ${
+                isRunning
+                  ? 'border-primary/60 bg-primary/5 ring-1 ring-primary/25'
+                  : 'border-outline-variant bg-surface-container-low/25'
+              }`}
             >
               {/* En-tête compact du prompt */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-outline-variant/70 bg-surface-container-low/60 px-4 py-2.5">
@@ -301,17 +307,21 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                   )}
                   <span
                     className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-sans text-[10px] font-semibold ${
-                      isOk
-                        ? 'border-success/30 bg-success/10 text-success'
-                        : 'border-error/30 bg-error/10 text-error'
+                      isRunning
+                        ? 'border-primary/40 bg-primary/15 text-primary'
+                        : isOk
+                          ? 'border-success/30 bg-success/10 text-success'
+                          : 'border-error/30 bg-error/10 text-error'
                     }`}
                   >
-                    {isOk ? (
+                    {isRunning ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : isOk ? (
                       <CheckCircle2 className="h-2.5 w-2.5" />
                     ) : (
                       <AlertCircle className="h-2.5 w-2.5" />
                     )}
-                    {isOk ? 'OK' : 'Erreur'}
+                    {isRunning ? 'En cours…' : isOk ? 'OK' : 'Erreur'}
                   </span>
                   <span>{formatTimeFr(tr.created_at)}</span>
                 </div>
@@ -439,7 +449,11 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                           type="button"
                           onClick={openStepDetails}
                           title={`Cliquer pour voir l'entrée et la sortie de ${st.label}`}
-                          className={`flex w-[150px] shrink-0 flex-col rounded-lg border ${style.border} bg-surface-container-lowest/95 p-2 text-left shadow-sm transition hover:ring-2 hover:ring-primary/40`}
+                          className={`flex w-[150px] shrink-0 flex-col rounded-lg border bg-surface-container-lowest/95 p-2 text-left shadow-sm transition hover:ring-2 hover:ring-primary/40 ${
+                            st.status === 'running'
+                              ? 'border-primary ring-2 ring-primary/35 shadow-md'
+                              : style.border
+                          }`}
                         >
                           <div className="flex items-center justify-between gap-1">
                             <span
@@ -448,11 +462,15 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                               <RoleIcon className="h-2.5 w-2.5" />
                               {style.label}
                             </span>
-                            <span
-                              className={`h-1.5 w-1.5 rounded-full ${
-                                st.status === 'error' ? 'bg-error' : 'bg-success'
-                              }`}
-                            />
+                            {st.status === 'running' ? (
+                              <Loader2 className="h-3 w-3 animate-spin text-primary" />
+                            ) : (
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  st.status === 'error' ? 'bg-error' : 'bg-success'
+                                }`}
+                              />
+                            )}
                           </div>
 
                           <div
@@ -530,14 +548,30 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                       });
                     }}
                     title="Cliquer pour lire la réponse finale"
-                    className="flex w-[80px] shrink-0 flex-col items-center rounded-lg border border-success/40 bg-surface-container-lowest/95 p-2 text-center shadow-sm transition hover:border-success hover:shadow"
+                    className={`flex w-[80px] shrink-0 flex-col items-center rounded-lg border bg-surface-container-lowest/95 p-2 text-center shadow-sm transition ${
+                      isRunning
+                        ? 'border-dashed border-primary/50 opacity-80'
+                        : 'border-success/40 hover:border-success hover:shadow'
+                    }`}
                   >
-                    <div className="flex h-6 w-6 items-center justify-center rounded-full bg-success/15 text-success">
-                      <Send className="h-3 w-3" />
+                    <div
+                      className={`flex h-6 w-6 items-center justify-center rounded-full ${
+                        isRunning
+                          ? 'bg-primary/15 text-primary'
+                          : 'bg-success/15 text-success'
+                      }`}
+                    >
+                      {isRunning ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Send className="h-3 w-3" />
+                      )}
                     </div>
-                    <div className="mt-1 text-[10px] font-bold text-on-surface">Réponse</div>
+                    <div className="mt-1 text-[10px] font-bold text-on-surface">
+                      {isRunning ? 'En cours' : 'Réponse'}
+                    </div>
                     <div className="font-mono text-[9px] text-on-surface-variant">
-                      {(tr.final_output || '').length} car.
+                      {isRunning ? '…' : `${(tr.final_output || '').length} car.`}
                     </div>
                   </button>
                   </div>
@@ -559,7 +593,9 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                           key={`bar-${tr.id}-${i}`}
                           title={`${st.label} (${st.model || st.role}) : ${formatDuration(st.latency_ms)} (${Math.round(rawPct)} %)`}
                           style={{ width: `${Math.max(6, rawPct)}%` }}
-                          className={`h-full rounded-full ${style.bar}`}
+                          className={`h-full rounded-full ${style.bar} ${
+                            st.status === 'running' ? 'animate-pulse' : ''
+                          }`}
                         />
                       );
                     })}

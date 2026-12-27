@@ -37,7 +37,12 @@ from app.security import (
 from pydantic import BaseModel, Field
 from app.services.ai_connector import test_connector
 from app.services.chain_runner import execute_chain_real
-from app.services.prompt_trace import build_steps_from_chain_result, record_prompt_trace
+from app.services.prompt_trace import (
+    abort_live_trace,
+    build_steps_from_chain_result,
+    finish_live_trace,
+    start_live_trace,
+)
 
 
 class ChainRunRequest(BaseModel):
@@ -628,7 +633,22 @@ async def run_chain_endpoint(
     db: Session = Depends(get_db),
 ):
     chain = _get_chain_or_404(chain_id, user, db)
-    result = await execute_chain_real(db, chain, payload.input, max_tokens=payload.max_tokens)
+    live_tid = start_live_trace(
+        tenant_id=chain.tenant_id,
+        actor_email=user.email,
+        source="chain_run",
+        prompt_text=payload.input,
+        chain_id=chain.id,
+        chain_name=chain.name,
+        route_type="multi_agent_chain",
+    )
+    try:
+        result = await execute_chain_real(
+            db, chain, payload.input, max_tokens=payload.max_tokens, live_trace_id=live_tid
+        )
+    except Exception:
+        abort_live_trace(live_tid)
+        raise
     # Confidentialité : ne jamais enregistrer le contenu du prompt dans AuditLog
     log_audit(
         db,
@@ -646,12 +666,9 @@ async def run_chain_endpoint(
         chain_result=result,
         chain_name=chain.name,
     )
-    record_prompt_trace(
+    finish_live_trace(
         db,
-        tenant_id=chain.tenant_id,
-        actor_email=user.email,
-        source="chain_run",
-        prompt_text=payload.input,
+        live_tid,
         final_output=result.get("final_output") or "",
         steps=trace_steps,
         chain_id=chain.id,

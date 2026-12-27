@@ -37,6 +37,7 @@ from app.services.resource_manager import (
 )
 from app.services.vault_service import count_all_vault_files
 from app.services.model_pulls import list_model_pulls, pull_ollama_model_tracked
+from app.services.prompt_trace import get_nexus_activity_summary
 from app.services.public_tunnel import (
     get_public_tunnel_status,
     start_public_tunnel,
@@ -380,6 +381,10 @@ async def cluster_status(
         "gpus": gpus,
         "models": models_out,
         "model_pulls": list_model_pulls(),
+        "nexus_activity": get_nexus_activity_summary(
+            tenant_id=user.tenant_id if user.role != "admin_plateforme" else None,
+            ollama_online=ollama_online,
+        ),
         "network": resources_eval["network"],
         "resources": resources_eval,
         "onboarding": onboarding_plan,

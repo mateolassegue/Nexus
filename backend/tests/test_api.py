@@ -1103,5 +1103,96 @@ def test_public_tunnel_and_api_urls_in_network_info(client, monkeypatch):
     assert net["api_url_local"].endswith("/v1")
 
 
+def test_live_in_progress_prompt_trace_visible_and_transitions_to_completed(client):
+    from app.database import SessionLocal
+    from app.services.prompt_trace import finish_live_trace, make_trace_step, start_live_trace, update_live_trace
+
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+    live_tid = start_live_trace(
+        tenant_id="tenant-alpha",
+        actor_email="operateur@alpha-elec.local",
+        source="inbound_api",
+        prompt_text="Explique l'architecture Nexus en direct",
+        chain_name="Boss → Agent Synthèse",
+        route_type="boss_to_agent",
+        tier_id="T6",
+        initial_steps=[
+            make_trace_step(
+                index=0,
+                node_id="boss-router",
+                label="Boss Orchestrateur",
+                role="boss",
+                model="qwen3.5:9b-q4_K_M",
+                latency_ms=120,
+                status="ok",
+                input_message="Explique l'architecture Nexus en direct",
+                output_message="Route vers Agent Synthèse",
+                handoff_label="→ Synthèse",
+            ),
+            make_trace_step(
+                index=1,
+                node_id="agent-synth",
+                label="Agent Synthèse",
+                role="agent",
+                model="qwen3.5:9b-q4_K_M",
+                status="running",
+                input_message="Explique l'architecture Nexus en direct",
+                output_message="Génération en cours...",
+                handoff_label="Génération...",
+            ),
+        ],
+    )
+    # 1. Pendant l'exécution, la trace apparaît immédiatement avec status="running" + état Nexus "active"
+    r_live = client.get("/api/rag/prompt-traces")
+    assert r_live.status_code == 200
+    found_live = next((t for t in r_live.json() if t["id"] == live_tid), None)
+    assert found_live is not None
+    assert found_live["status"] == "running"
+    assert len(found_live["steps"]) == 2
+    assert found_live["steps"][1]["status"] == "running"
+
+    from app.services.prompt_trace import get_nexus_activity_summary
+    act_running = get_nexus_activity_summary("tenant-alpha", ollama_online=True)
+    assert act_running["state"] == "active"
+    assert act_running["label"] == "Actif"
+    assert "Agent Synthèse" in act_running["detail"]
+
+    # 2. Isolation multi-tenant aussi sur les traces en cours
+    _login(client, "ingenieur@beta-erp.local", "BetaDemo2026!")
+    r_beta = client.get("/api/rag/prompt-traces")
+    assert all(t["id"] != live_tid for t in r_beta.json())
+
+    # 3. À la fin, la trace bascule en "completed" avec le même ID (sans doublon) + état Nexus "replied"
+    update_live_trace(
+        live_tid,
+        upsert_step=make_trace_step(
+            index=1,
+            node_id="agent-synth",
+            label="Agent Synthèse",
+            role="agent",
+            model="qwen3.5:9b-q4_K_M",
+            latency_ms=850,
+            status="ok",
+            input_message="Explique l'architecture Nexus en direct",
+            output_message="Voici l'architecture Nexus.",
+            handoff_label="Réponse finale",
+        ),
+    )
+    with SessionLocal() as sdb:
+        finish_live_trace(sdb, live_tid, final_output="Voici l'architecture Nexus.", status="completed")
+
+    act_replied = get_nexus_activity_summary("tenant-alpha", ollama_online=True)
+    assert act_replied["state"] == "replied"
+    assert act_replied["label"] == "Répondu"
+
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+    r_done = client.get("/api/rag/prompt-traces")
+    matches = [t for t in r_done.json() if t["id"] == live_tid]
+    assert len(matches) == 1
+    assert matches[0]["status"] == "completed"
+    assert matches[0]["steps"][1]["status"] == "ok"
+
+
+
 
 

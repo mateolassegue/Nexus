@@ -14,7 +14,12 @@ from app.models import AgentChain, ChainVersion, ChefProposal, Tenant, User
 from app.schemas import ChefPromptRequest, ChefProposalOut
 from app.security import assert_tenant_access, get_current_user, log_audit
 from app.services.chef_orchestrator import build_chef_proposal
-from app.services.prompt_trace import make_trace_step, record_prompt_trace
+from app.services.prompt_trace import (
+    abort_live_trace,
+    finish_live_trace,
+    make_trace_step,
+    start_live_trace,
+)
 from app.services.resource_manager import get_configured_orchestrator
 from app.services.diagnostics import recompute_chain_health, resolve_node_incidents
 from app.routers.chains import _validate_node_connectors
@@ -153,7 +158,34 @@ async def chef_propose(
 ):
     chain = _get_chain(chain_id, user, db)
     t0 = time.perf_counter()
-    result = await build_chef_proposal(db, chain, payload.message, use_llm=payload.use_llm)
+    pending_model = (get_configured_orchestrator() or "orchestrateur-local") if payload.use_llm else "chef-regles-deterministes"
+    live_tid = start_live_trace(
+        tenant_id=chain.tenant_id,
+        actor_email=user.email,
+        source="chef_chat",
+        prompt_text=payload.message.strip(),
+        chain_id=chain.id,
+        chain_name="Chef Orchestrateur (Espace de travail)" if chain.id == "workspace" else f"Chef → {chain.name}",
+        route_type="chef_orchestrator",
+        initial_steps=[
+            make_trace_step(
+                index=0,
+                node_id="chef-orchestrator",
+                label="Chef Orchestrateur",
+                role="chef",
+                model=pending_model,
+                status="running",
+                input_message=payload.message.strip(),
+                output_message="Analyse de la demande en cours...",
+                handoff_label="En cours...",
+            )
+        ],
+    )
+    try:
+        result = await build_chef_proposal(db, chain, payload.message, use_llm=payload.use_llm)
+    except Exception:
+        abort_live_trace(live_tid)
+        raise
     chef_ms = int((time.perf_counter() - t0) * 1000)
 
     status_value = "pending" if result["action_type"] == "modify" and result["after_snapshot"] else "info"
@@ -200,12 +232,9 @@ async def chef_propose(
         hist.append({"user": payload.message.strip(), "assistant": result["assistant_reply"]})
         if len(hist) > 12:
             del hist[:-12]
-        record_prompt_trace(
+        finish_live_trace(
             db,
-            tenant_id=chain.tenant_id,
-            actor_email=user.email,
-            source="chef_chat",
-            prompt_text=payload.message.strip(),
+            live_tid,
             final_output=result["assistant_reply"],
             steps=chef_steps,
             chain_id="workspace",
@@ -244,12 +273,9 @@ async def chef_propose(
         chain.tenant_id,
         detail=f"Action={proposal.action_type}, mode={proposal.mode_used} (requête non journalisée)",
     )
-    record_prompt_trace(
+    finish_live_trace(
         db,
-        tenant_id=chain.tenant_id,
-        actor_email=user.email,
-        source="chef_chat",
-        prompt_text=payload.message.strip(),
+        live_tid,
         final_output=result["assistant_reply"],
         steps=chef_steps,
         chain_id=chain.id,
