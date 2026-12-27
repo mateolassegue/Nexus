@@ -3,20 +3,20 @@ import {
   AlertCircle,
   ArrowRight,
   Bot,
+  Check,
   CheckCircle2,
   Clock,
   Copy,
-  Check,
   Cpu,
   Database,
   GitBranch,
   Globe,
-  Layers,
   MessageSquare,
   Send,
   Sparkles,
   User,
   Wrench,
+  X,
   Zap,
 } from 'lucide-react';
 import { formatTimeFr } from '../lib/format';
@@ -55,6 +55,20 @@ export interface PromptTraceEntry {
   models_used: string[];
   steps: PromptTraceStep[];
   created_at: string;
+}
+
+interface ConnectionPopupState {
+  fromLabel: string;
+  fromModel?: string;
+  toLabel: string;
+  toModel?: string;
+  handoffLabel?: string;
+  latencyMs?: number;
+  tokensOut?: number;
+  primaryTitle: string;
+  primaryMessage: string;
+  secondaryTitle?: string;
+  secondaryMessage?: string;
 }
 
 function formatDuration(ms: number): string {
@@ -101,7 +115,6 @@ function routeTypeMeta(routeType: string): { label: string; cls: string } {
 interface RoleStyle {
   badge: string;
   border: string;
-  bg: string;
   bar: string;
   dot: string;
   label: string;
@@ -113,8 +126,7 @@ function getRoleStyle(role: string): RoleStyle {
     case 'boss':
       return {
         badge: 'bg-violet-500/15 text-violet-300 border-violet-500/40',
-        border: 'border-violet-500/50',
-        bg: 'bg-violet-500/10',
+        border: 'border-violet-500/45',
         bar: 'bg-violet-500',
         dot: 'bg-violet-400',
         label: 'Orchestrateur',
@@ -123,8 +135,7 @@ function getRoleStyle(role: string): RoleStyle {
     case 'rag':
       return {
         badge: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40',
-        border: 'border-cyan-500/50',
-        bg: 'bg-cyan-500/10',
+        border: 'border-cyan-500/45',
         bar: 'bg-cyan-500',
         dot: 'bg-cyan-400',
         label: 'RAG / Archives',
@@ -133,8 +144,7 @@ function getRoleStyle(role: string): RoleStyle {
     case 'web_search':
       return {
         badge: 'bg-sky-500/15 text-sky-300 border-sky-500/40',
-        border: 'border-sky-500/50',
-        bg: 'bg-sky-500/10',
+        border: 'border-sky-500/45',
         bar: 'bg-sky-500',
         dot: 'bg-sky-400',
         label: 'Web Live',
@@ -143,8 +153,7 @@ function getRoleStyle(role: string): RoleStyle {
     case 'tool':
       return {
         badge: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
-        border: 'border-amber-500/50',
-        bg: 'bg-amber-500/10',
+        border: 'border-amber-500/45',
         bar: 'bg-amber-500',
         dot: 'bg-amber-400',
         label: 'Outil / Vérif',
@@ -153,8 +162,7 @@ function getRoleStyle(role: string): RoleStyle {
     case 'chef':
       return {
         badge: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/40',
-        border: 'border-indigo-500/50',
-        bg: 'bg-indigo-500/10',
+        border: 'border-indigo-500/45',
         bar: 'bg-indigo-500',
         dot: 'bg-indigo-400',
         label: 'Chef',
@@ -163,8 +171,7 @@ function getRoleStyle(role: string): RoleStyle {
     default:
       return {
         badge: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
-        border: 'border-emerald-500/50',
-        bg: 'bg-emerald-500/10',
+        border: 'border-emerald-500/45',
         bar: 'bg-emerald-500',
         dot: 'bg-emerald-400',
         label: 'Modèle IA',
@@ -179,10 +186,22 @@ interface Props {
 }
 
 export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [selectedStepIdx, setSelectedStepIdx] = useState<number>(0);
-  const [messageMode, setMessageMode] = useState<'step' | 'thread'>('step');
+  const [popup, setPopup] = useState<ConnectionPopupState | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Escape ferme uniquement le pop-up de connexion s'il est ouvert
+  useEffect(() => {
+    if (!popup) return;
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        setPopup(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
+  }, [popup]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -202,26 +221,6 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
       );
     });
   }, [traces, search]);
-
-  useEffect(() => {
-    if (filtered.length === 0) {
-      setSelectedId(null);
-      return;
-    }
-    if (!selectedId || !filtered.some((t) => t.id === selectedId)) {
-      setSelectedId(filtered[0].id);
-      setSelectedStepIdx(0);
-    }
-  }, [filtered, selectedId]);
-
-  const activeTrace = useMemo(
-    () => filtered.find((t) => t.id === selectedId) || filtered[0] || null,
-    [filtered, selectedId],
-  );
-
-  useEffect(() => {
-    setSelectedStepIdx(0);
-  }, [activeTrace?.id]);
 
   const handleCopy = (key: string, text: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
@@ -244,513 +243,453 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
             <code className="rounded bg-surface-container px-1 py-0.5 font-mono text-[11px]">
               /v1/chat/completions
             </code>{' '}
-            pour visualiser ici le graphe des modèles, leurs temps d&apos;exécution et les messages
-            intermédiaires échangés.
+            pour voir apparaître chaque prompt, son graphe de modèles et les temps associés.
           </p>
         </div>
       </div>
     );
   }
 
-  const steps = activeTrace?.steps || [];
-  const safeStepIdx = Math.min(selectedStepIdx, Math.max(0, steps.length - 1));
-  const activeStep = steps[safeStepIdx] || null;
-  const sumStepsMs = steps.reduce((acc, s) => acc + Math.max(0, s.latency_ms || 0), 0);
-  const timelineDenom = Math.max(1, sumStepsMs, activeTrace?.total_latency_ms || 0);
-
   return (
-    <div className="flex flex-1 min-h-0 overflow-hidden">
-      {/* Colonne gauche : liste des prompts */}
-      <aside className="flex w-[280px] shrink-0 flex-col border-r border-outline-variant bg-surface-container-low/30">
-        <div className="flex items-center justify-between border-b border-outline-variant/60 px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-          <span>Prompts ({filtered.length})</span>
-          <span>Temps</span>
-        </div>
-        <div className="flex-1 overflow-y-auto divide-y divide-outline-variant/40">
-          {filtered.map((tr) => {
-            const isSelected = activeTrace?.id === tr.id;
-            const rtMeta = routeTypeMeta(tr.route_type);
-            const isErr = tr.status !== 'completed';
-            return (
-              <button
-                key={tr.id}
-                type="button"
-                onClick={() => setSelectedId(tr.id)}
-                className={`w-full px-3 py-2.5 text-left transition ${
-                  isSelected
-                    ? 'bg-primary/12 border-l-2 border-l-primary'
-                    : 'hover:bg-surface-container/60 border-l-2 border-l-transparent'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <p className="line-clamp-2 text-[11px] font-semibold leading-snug text-on-surface">
+    <div className="relative flex-1 overflow-y-auto bg-surface-container-lowest p-4">
+      {/* Zone unique : liste verticale des prompts avec graphe + temps en dessous */}
+      <div className="space-y-4">
+        {filtered.map((tr) => {
+          const steps = tr.steps || [];
+          const rtMeta = routeTypeMeta(tr.route_type);
+          const sumStepsMs = steps.reduce((acc, s) => acc + Math.max(0, s.latency_ms || 0), 0);
+          const timelineDenom = Math.max(1, sumStepsMs, tr.total_latency_ms || 0);
+          const isOk = tr.status === 'completed';
+
+          return (
+            <article
+              key={tr.id}
+              className="overflow-hidden rounded-xl border border-outline-variant bg-surface-container-low/25 shadow-sm"
+            >
+              {/* En-tête compact du prompt */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-outline-variant/70 bg-surface-container-low/60 px-4 py-2.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <span
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold ${rtMeta.cls}`}
+                  >
+                    <GitBranch className="h-3 w-3" />
+                    {tr.chain_name || rtMeta.label}
+                  </span>
+                  <p
+                    className="min-w-0 flex-1 truncate text-xs font-semibold text-on-surface"
+                    title={tr.prompt_text}
+                  >
                     {tr.prompt_text || '(Prompt vide)'}
                   </p>
-                  <span
-                    className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
-                      isErr
-                        ? 'bg-error/15 text-error'
-                        : 'bg-surface-container-high text-on-surface'
-                    }`}
-                  >
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2.5 font-mono text-[10px] tabular-nums text-on-surface-variant">
+                  {tr.tier_id && (
+                    <span className="rounded border border-outline-variant bg-surface-container px-1.5 py-0.5 font-semibold">
+                      {tr.tier_id}
+                    </span>
+                  )}
+                  <span className="inline-flex items-center gap-1 font-semibold text-on-surface">
+                    <Clock className="h-3 w-3 text-primary" />
                     {formatDuration(tr.total_latency_ms)}
                   </span>
-                </div>
-
-                <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                  <span
-                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold ${rtMeta.cls}`}
-                  >
-                    <GitBranch className="h-2.5 w-2.5" />
-                    {rtMeta.label}
-                  </span>
-                  <span className="rounded bg-surface-container px-1.5 py-0.5 font-mono text-[9px] text-on-surface-variant">
-                    {tr.steps.length} étape{tr.steps.length > 1 ? 's' : ''}
-                  </span>
-                </div>
-
-                {tr.models_used && tr.models_used.length > 0 && (
-                  <div className="mt-1.5 flex flex-wrap gap-1">
-                    {tr.models_used.slice(0, 3).map((m) => (
-                      <span
-                        key={m}
-                        className="max-w-[160px] truncate rounded border border-outline-variant/60 bg-surface-container-lowest px-1.5 py-0.5 font-mono text-[9px] text-on-surface-variant"
-                        title={m}
-                      >
-                        {m}
-                      </span>
-                    ))}
-                    {tr.models_used.length > 3 && (
-                      <span className="font-mono text-[9px] text-on-surface-variant">
-                        +{tr.models_used.length - 3}
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                <div className="mt-1.5 flex items-center justify-between text-[9px] text-on-surface-variant/80">
-                  <span className="truncate max-w-[165px]" title={tr.chain_name || ''}>
-                    {tr.chain_name || tr.source}
-                  </span>
-                  <span className="font-mono tabular-nums">{formatTimeFr(tr.created_at)}</span>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </aside>
-
-      {/* Colonne droite : visualisation graphique de la chaîne, temps par modèle & échanges inter-modèles */}
-      {activeTrace && (
-        <section className="flex flex-1 min-w-0 flex-col overflow-y-auto bg-surface-container-lowest">
-          {/* 1. Bandeau récapitulatif : Prompt + Chaîne + Métriques */}
-          <div className="shrink-0 border-b border-outline-variant bg-surface-container-low/40 px-4 py-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
-                    routeTypeMeta(activeTrace.route_type).cls
-                  }`}
-                >
-                  <GitBranch className="h-3 w-3" />
-                  {activeTrace.chain_name || routeTypeMeta(activeTrace.route_type).label}
-                </span>
-                {activeTrace.tier_id && (
-                  <span className="rounded border border-outline-variant bg-surface-container px-1.5 py-0.5 font-mono text-[10px] font-semibold text-on-surface-variant">
-                    {activeTrace.tier_id}
-                  </span>
-                )}
-                <span
-                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
-                    activeTrace.status === 'completed'
-                      ? 'border-success/30 bg-success/10 text-success'
-                      : 'border-error/30 bg-error/10 text-error'
-                  }`}
-                >
-                  {activeTrace.status === 'completed' ? (
-                    <CheckCircle2 className="h-3 w-3" />
-                  ) : (
-                    <AlertCircle className="h-3 w-3" />
+                  {tr.total_tokens > 0 && (
+                    <span className="inline-flex items-center gap-0.5">
+                      <Zap className="h-3 w-3 text-amber-400" />
+                      {tr.total_tokens} tok
+                    </span>
                   )}
-                  {activeTrace.status === 'completed' ? 'Terminé' : 'Erreur'}
-                </span>
-              </div>
-
-              <div className="flex items-center gap-3 font-mono text-[11px] tabular-nums text-on-surface-variant">
-                <span className="inline-flex items-center gap-1 font-semibold text-on-surface">
-                  <Clock className="h-3.5 w-3.5 text-primary" />
-                  {formatDuration(activeTrace.total_latency_ms)}
-                </span>
-                {activeTrace.total_tokens > 0 && (
-                  <span className="inline-flex items-center gap-1">
-                    <Zap className="h-3.5 w-3.5 text-amber-400" />
-                    {activeTrace.total_tokens} tok
+                  <span
+                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-sans text-[10px] font-semibold ${
+                      isOk
+                        ? 'border-success/30 bg-success/10 text-success'
+                        : 'border-error/30 bg-error/10 text-error'
+                    }`}
+                  >
+                    {isOk ? (
+                      <CheckCircle2 className="h-2.5 w-2.5" />
+                    ) : (
+                      <AlertCircle className="h-2.5 w-2.5" />
+                    )}
+                    {isOk ? 'OK' : 'Erreur'}
                   </span>
-                )}
-                <span className="inline-flex items-center gap-1">
-                  <Layers className="h-3.5 w-3.5 text-secondary" />
-                  {activeTrace.models_used.length || steps.length} modèle
-                  {(activeTrace.models_used.length || steps.length) > 1 ? 's' : ''}
-                </span>
-              </div>
-            </div>
-
-            {/* Prompt initial */}
-            <div className="mt-2.5 rounded-lg border border-outline-variant/70 bg-surface-container-lowest px-3 py-2">
-              <div className="mb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                <span className="inline-flex items-center gap-1">
-                  <User className="h-3 w-3 text-primary" />
-                  Prompt envoyé ({activeTrace.actor_email})
-                </span>
-                <span className="font-mono normal-case">{formatTimeFr(activeTrace.created_at)}</span>
-              </div>
-              <p className="max-h-20 overflow-y-auto whitespace-pre-wrap text-xs text-on-surface">
-                {activeTrace.prompt_text}
-              </p>
-            </div>
-          </div>
-
-          {/* 2. Barre graphique de répartition du temps entre modèles (Timeline) */}
-          {steps.length > 0 && (
-            <div className="shrink-0 border-b border-outline-variant/70 px-4 py-2.5">
-              <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                <span>Répartition graphique du temps par modèle</span>
-                <span className="font-mono normal-case">
-                  Total : {formatDuration(activeTrace.total_latency_ms)}
-                </span>
-              </div>
-              <div className="flex h-4 w-full overflow-hidden rounded-full bg-surface-container-high p-0.5 gap-0.5">
-                {steps.map((st, i) => {
-                  const style = getRoleStyle(st.role);
-                  const rawPct =
-                    sumStepsMs > 0
-                      ? ((st.latency_ms || 0) / sumStepsMs) * 100
-                      : 100 / steps.length;
-                  const widthPct = Math.max(6, rawPct);
-                  const isSel = i === safeStepIdx;
-                  return (
-                    <button
-                      key={`${st.node_id}-${i}`}
-                      type="button"
-                      onClick={() => {
-                        setSelectedStepIdx(i);
-                        setMessageMode('step');
-                      }}
-                      title={`${st.label} (${st.model || st.role}) : ${formatDuration(st.latency_ms)} (${Math.round(rawPct)} %)`}
-                      style={{ width: `${widthPct}%` }}
-                      className={`h-full rounded-full transition-all ${style.bar} ${
-                        isSel
-                          ? 'ring-2 ring-white/80 brightness-110'
-                          : 'opacity-80 hover:opacity-100'
-                      }`}
-                    />
-                  );
-                })}
-              </div>
-              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
-                {steps.map((st, i) => {
-                  const style = getRoleStyle(st.role);
-                  const pct =
-                    sumStepsMs > 0
-                      ? Math.round(((st.latency_ms || 0) / sumStepsMs) * 100)
-                      : Math.round(100 / steps.length);
-                  return (
-                    <button
-                      key={`leg-${st.node_id}-${i}`}
-                      type="button"
-                      onClick={() => {
-                        setSelectedStepIdx(i);
-                        setMessageMode('step');
-                      }}
-                      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[10px] transition ${
-                        i === safeStepIdx
-                          ? 'bg-surface-container-high font-semibold text-on-surface'
-                          : 'text-on-surface-variant hover:text-on-surface'
-                      }`}
-                    >
-                      <span className={`h-2 w-2 rounded-full ${style.dot}`} />
-                      <span>{st.label}</span>
-                      <span className="font-mono text-[9px] text-on-surface-variant">
-                        {formatDuration(st.latency_ms)} ({pct}%)
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* 3. Graphe interactif de la chaîne & des modèles */}
-          <div
-            className="shrink-0 border-b border-outline-variant px-4 py-4"
-            style={{
-              backgroundImage:
-                'radial-gradient(circle, rgba(148,163,184,0.16) 1px, transparent 1px)',
-              backgroundSize: '18px 18px',
-            }}
-          >
-            <div className="mb-2.5 flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                Graphe d&apos;exécution de la chaîne — cliquez sur un modèle ou un lien pour voir les
-                messages intermédiaires
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-2">
-              {/* Nœud Départ : Utilisateur */}
-              <div className="flex w-[112px] shrink-0 flex-col items-center rounded-xl border border-primary/40 bg-surface-container-lowest/95 p-2.5 text-center shadow-sm">
-                <div className="flex h-7 w-7 items-center justify-center rounded-full bg-primary/15 text-primary">
-                  <User className="h-3.5 w-3.5" />
-                </div>
-                <div className="mt-1.5 text-[10px] font-bold text-on-surface">Prompt</div>
-                <div className="mt-0.5 font-mono text-[9px] text-on-surface-variant">
-                  {activeTrace.prompt_text.length} car.
+                  <span>{formatTimeFr(tr.created_at)}</span>
                 </div>
               </div>
 
-              {steps.map((st, idx) => {
-                const style = getRoleStyle(st.role);
-                const RoleIcon = style.Icon;
-                const isSel = idx === safeStepIdx;
-                const pctOfTotal = Math.min(
-                  100,
-                  Math.round(((st.latency_ms || 0) / timelineDenom) * 100),
-                );
-                const prevHandoff =
-                  idx === 0
-                    ? 'Entrée'
-                    : steps[idx - 1]?.handoff_label || 'Message intermédiaire';
-
-                return (
-                  <React.Fragment key={`${st.node_id}-${idx}`}>
-                    {/* Flèche graphique inter-modèles cliquable */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedStepIdx(idx);
-                        setMessageMode('step');
-                      }}
-                      title={`Voir le message transmis à ${st.label}`}
-                      className="group flex shrink-0 flex-col items-center gap-1 px-0.5"
-                    >
-                      <span
-                        className={`max-w-[110px] truncate rounded-full border px-1.5 py-0.5 text-[9px] font-medium transition ${
-                          isSel
-                            ? 'border-primary bg-primary/15 text-primary'
-                            : 'border-outline-variant bg-surface-container-lowest text-on-surface-variant group-hover:border-primary/60 group-hover:text-on-surface'
-                        }`}
-                      >
-                        {prevHandoff}
-                      </span>
-                      <div className="flex items-center">
-                        <div
-                          className={`h-0.5 w-7 rounded-full transition ${
-                            isSel ? 'bg-primary' : 'bg-outline-variant group-hover:bg-primary/60'
-                          }`}
-                        />
-                        <ArrowRight
-                          className={`-ml-1 h-3.5 w-3.5 transition ${
-                            isSel
-                              ? 'text-primary'
-                              : 'text-outline-variant group-hover:text-primary/70'
-                          }`}
-                        />
-                      </div>
-                    </button>
-
-                    {/* Carte graphique du modèle / étape */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedStepIdx(idx);
-                        setMessageMode('step');
-                      }}
-                      className={`group relative flex w-[196px] shrink-0 flex-col rounded-xl border bg-surface-container-lowest/95 p-2.5 text-left shadow-sm transition ${
-                        isSel
-                          ? `${style.border} ring-2 ring-primary/40 shadow-md`
-                          : 'border-outline-variant hover:border-primary/50'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span
-                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold ${style.badge}`}
-                        >
-                          <RoleIcon className="h-2.5 w-2.5" />
-                          {style.label}
-                        </span>
-                        <span
-                          className={`h-2 w-2 rounded-full ${
-                            st.status === 'error' ? 'bg-error' : 'bg-success'
-                          }`}
-                        />
-                      </div>
-
-                      <div
-                        className="mt-1.5 truncate text-xs font-bold text-on-surface"
-                        title={st.label}
-                      >
-                        {idx + 1}. {st.label}
-                      </div>
-
-                      <div
-                        className="mt-0.5 truncate rounded bg-surface-container px-1.5 py-0.5 font-mono text-[10px] text-on-surface-variant"
-                        title={st.model || '—'}
-                      >
-                        {st.model || 'modèle interne'}
-                      </div>
-
-                      {/* Temps + débit */}
-                      <div className="mt-2 flex items-center justify-between font-mono text-[10px] tabular-nums">
-                        <span className="font-semibold text-on-surface">
-                          {formatDuration(st.latency_ms)}
-                        </span>
-                        <span className="text-[9px] text-on-surface-variant">
-                          {st.tokens_per_sec > 0
-                            ? `${st.tokens_per_sec} tok/s`
-                            : st.tokens_out > 0
-                              ? `${st.tokens_out} tok`
-                              : `${pctOfTotal}%`}
-                        </span>
-                      </div>
-                      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-container-high">
-                        <div
-                          className={`h-full rounded-full ${style.bar}`}
-                          style={{ width: `${Math.max(8, pctOfTotal)}%` }}
-                        />
-                      </div>
-                    </button>
-                  </React.Fragment>
-                );
-              })}
-
-              {/* Flèche vers Réponse finale */}
-              <div className="flex shrink-0 flex-col items-center gap-1 px-0.5">
-                <span className="rounded-full border border-success/40 bg-success/10 px-1.5 py-0.5 text-[9px] font-medium text-success">
-                  Sortie
-                </span>
-                <div className="flex items-center">
-                  <div className="h-0.5 w-6 rounded-full bg-success/50" />
-                  <ArrowRight className="-ml-1 h-3.5 w-3.5 text-success" />
-                </div>
-              </div>
-
-              {/* Nœud Arrivée : Réponse finale */}
-              <div className="flex w-[118px] shrink-0 flex-col items-center rounded-xl border border-success/40 bg-surface-container-lowest/95 p-2.5 text-center shadow-sm">
-                <div className="flex h-7 w-7 items-center justify-center rounded-full bg-success/15 text-success">
-                  <Send className="h-3.5 w-3.5" />
-                </div>
-                <div className="mt-1.5 text-[10px] font-bold text-on-surface">Réponse</div>
-                <div className="mt-0.5 font-mono text-[9px] text-on-surface-variant">
-                  {(activeTrace.final_output || '').length} car.
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* 4. Inspecteur des messages intermédiaires entre modèles */}
-          <div className="flex flex-1 flex-col p-4">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <MessageSquare className="h-4 w-4 text-primary" />
-                <h3 className="text-xs font-bold text-on-surface">
-                  Messages intermédiaires entre les modèles
-                </h3>
-                {activeStep && messageMode === 'step' && (
-                  <span className="rounded-full border border-outline-variant bg-surface-container px-2 py-0.5 font-mono text-[10px] text-on-surface-variant">
-                    Étape {safeStepIdx + 1}/{steps.length} · {activeStep.label}
-                  </span>
-                )}
-              </div>
-
-              <div className="inline-flex rounded-lg border border-outline-variant bg-surface-container-low p-0.5 text-[10px] font-medium">
-                <button
-                  type="button"
-                  onClick={() => setMessageMode('step')}
-                  className={`rounded-md px-2.5 py-1 transition ${
-                    messageMode === 'step'
-                      ? 'bg-primary text-on-primary shadow-sm'
-                      : 'text-on-surface-variant hover:text-on-surface'
-                  }`}
-                >
-                  Étape sélectionnée
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMessageMode('thread')}
-                  className={`rounded-md px-2.5 py-1 transition ${
-                    messageMode === 'thread'
-                      ? 'bg-primary text-on-primary shadow-sm'
-                      : 'text-on-surface-variant hover:text-on-surface'
-                  }`}
-                >
-                  Fil complet ({steps.length})
-                </button>
-              </div>
-            </div>
-
-            {messageMode === 'step' && activeStep ? (
-              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                {/* Entrée reçue par le modèle */}
-                <div className="flex flex-col rounded-xl border border-outline-variant bg-surface-container-low/40 overflow-hidden">
-                  <div className="flex items-center justify-between border-b border-outline-variant/60 bg-surface-container-low px-3 py-2">
-                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-on-surface">
-                      <span className="h-2 w-2 rounded-full bg-sky-400" />
-                      <span>
-                        Entrée reçue{' '}
-                        <span className="font-normal text-on-surface-variant">
-                          (depuis {safeStepIdx === 0 ? 'Utilisateur' : steps[safeStepIdx - 1]?.label})
-                        </span>
-                      </span>
+              {/* Graphe de la chaîne : cliquez sur les connexions pour voir les prompts en pop-up */}
+              <div
+                className="px-4 py-3.5"
+                style={{
+                  backgroundImage:
+                    'radial-gradient(circle, rgba(148,163,184,0.16) 1px, transparent 1px)',
+                  backgroundSize: '18px 18px',
+                }}
+              >
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                  {/* Nœud Départ : Prompt */}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPopup({
+                        fromLabel: `Utilisateur (${tr.actor_email})`,
+                        toLabel: steps[0]?.label || 'Nexus',
+                        toModel: steps[0]?.model,
+                        handoffLabel: 'Prompt initial',
+                        primaryTitle: 'Prompt envoyé par l’utilisateur',
+                        primaryMessage: tr.prompt_text || '—',
+                      })
+                    }
+                    title="Cliquer pour lire le prompt complet"
+                    className="flex w-[104px] shrink-0 flex-col items-center rounded-xl border border-primary/40 bg-surface-container-lowest/95 p-2.5 text-center shadow-sm transition hover:border-primary hover:shadow"
+                  >
+                    <div className="flex h-7 w-7 items-center justify-center rounded-full bg-primary/15 text-primary">
+                      <User className="h-3.5 w-3.5" />
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleCopy(`in-${safeStepIdx}`, activeStep.input_message || '')}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-on-surface-variant hover:bg-surface-container hover:text-on-surface"
-                    >
-                      {copiedKey === `in-${safeStepIdx}` ? (
-                        <Check className="h-3 w-3 text-success" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                      Copier
-                    </button>
-                  </div>
-                  <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words p-3 font-mono text-[11px] leading-relaxed text-on-surface">
-                    {activeStep.input_message || '—'}
-                  </pre>
-                </div>
-
-                {/* Sortie produite / transmise au modèle suivant */}
-                <div className="flex flex-col rounded-xl border border-outline-variant bg-surface-container-low/40 overflow-hidden">
-                  <div className="flex items-center justify-between border-b border-outline-variant/60 bg-surface-container-low px-3 py-2">
-                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-on-surface">
-                      <span
-                        className={`h-2 w-2 rounded-full ${
-                          activeStep.status === 'error' ? 'bg-error' : 'bg-emerald-400'
-                        }`}
-                      />
-                      <span>
-                        Message produit{' '}
-                        <span className="font-normal text-on-surface-variant">
-                          (vers{' '}
-                          {safeStepIdx < steps.length - 1
-                            ? steps[safeStepIdx + 1]?.label
-                            : 'Réponse finale'}
-                          )
-                        </span>
-                      </span>
+                    <div className="mt-1 text-[10px] font-bold text-on-surface">Prompt</div>
+                    <div className="font-mono text-[9px] text-on-surface-variant">
+                      {tr.prompt_text.length} car.
                     </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleCopy(
-                          `out-${safeStepIdx}`,
-                          activeStep.output_message || activeStep.error || '',
-                        )
+                  </button>
+
+                  {steps.map((st, idx) => {
+                    const style = getRoleStyle(st.role);
+                    const RoleIcon = style.Icon;
+                    const pctOfTotal = Math.min(
+                      100,
+                      Math.round(((st.latency_ms || 0) / timelineDenom) * 100),
+                    );
+                    const prevStep = idx > 0 ? steps[idx - 1] : null;
+                    const connLabel =
+                      idx === 0
+                        ? 'Prompt'
+                        : prevStep?.handoff_label || 'Message';
+
+                    const openIncomingConnection = () => {
+                      if (idx === 0) {
+                        setPopup({
+                          fromLabel: `Utilisateur (${tr.actor_email})`,
+                          toLabel: st.label,
+                          toModel: st.model,
+                          handoffLabel: 'Prompt envoyé',
+                          primaryTitle: `Message transmis à ${st.label}`,
+                          primaryMessage: st.input_message || tr.prompt_text || '—',
+                        });
+                      } else if (prevStep) {
+                        const prevOut = prevStep.output_message || prevStep.error || '—';
+                        const nextIn = st.input_message || '';
+                        const hasDifferentInput =
+                          Boolean(nextIn.trim()) && nextIn.trim() !== prevOut.trim();
+                        setPopup({
+                          fromLabel: prevStep.label,
+                          fromModel: prevStep.model,
+                          toLabel: st.label,
+                          toModel: st.model,
+                          handoffLabel: prevStep.handoff_label || 'Échange intermédiaire',
+                          latencyMs: prevStep.latency_ms,
+                          tokensOut: prevStep.tokens_out,
+                          primaryTitle: `Message produit par ${prevStep.label}`,
+                          primaryMessage: prevOut,
+                          secondaryTitle: hasDifferentInput
+                            ? `Contexte complet reçu par ${st.label}`
+                            : undefined,
+                          secondaryMessage: hasDifferentInput ? nextIn : undefined,
+                        });
                       }
+                    };
+
+                    const openStepDetails = () => {
+                      setPopup({
+                        fromLabel: prevStep ? prevStep.label : `Utilisateur (${tr.actor_email})`,
+                        fromModel: prevStep?.model,
+                        toLabel: st.label,
+                        toModel: st.model,
+                        handoffLabel: st.handoff_label || style.label,
+                        latencyMs: st.latency_ms,
+                        tokensOut: st.tokens_out,
+                        primaryTitle: `Entrée reçue par ${st.label}`,
+                        primaryMessage: st.input_message || tr.prompt_text || '—',
+                        secondaryTitle: `Sortie produite par ${st.label}`,
+                        secondaryMessage: st.output_message || st.error || '—',
+                      });
+                    };
+
+                    return (
+                      <React.Fragment key={`${tr.id}-${st.node_id}-${idx}`}>
+                        {/* Connexion cliquable → pop-up du prompt / message intermédiaire */}
+                        <button
+                          type="button"
+                          onClick={openIncomingConnection}
+                          title={`Cliquer pour voir le message transmis vers ${st.label}`}
+                          className="group flex shrink-0 flex-col items-center gap-1 px-0.5"
+                        >
+                          <span className="inline-flex max-w-[116px] items-center gap-1 truncate rounded-full border border-primary/40 bg-surface-container-lowest px-2 py-0.5 text-[9px] font-semibold text-primary shadow-sm transition group-hover:bg-primary group-hover:text-on-primary">
+                            <MessageSquare className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">{connLabel}</span>
+                          </span>
+                          <div className="flex items-center">
+                            <div className="h-0.5 w-7 rounded-full bg-primary/50 transition group-hover:bg-primary" />
+                            <ArrowRight className="-ml-1 h-3.5 w-3.5 text-primary/70 transition group-hover:text-primary" />
+                          </div>
+                        </button>
+
+                        {/* Carte du modèle */}
+                        <button
+                          type="button"
+                          onClick={openStepDetails}
+                          title={`Cliquer pour voir l'entrée et la sortie de ${st.label}`}
+                          className={`flex w-[192px] shrink-0 flex-col rounded-xl border ${style.border} bg-surface-container-lowest/95 p-2.5 text-left shadow-sm transition hover:ring-2 hover:ring-primary/40`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold ${style.badge}`}
+                            >
+                              <RoleIcon className="h-2.5 w-2.5" />
+                              {style.label}
+                            </span>
+                            <span
+                              className={`h-2 w-2 rounded-full ${
+                                st.status === 'error' ? 'bg-error' : 'bg-success'
+                              }`}
+                            />
+                          </div>
+
+                          <div
+                            className="mt-1.5 truncate text-xs font-bold text-on-surface"
+                            title={st.label}
+                          >
+                            {idx + 1}. {st.label}
+                          </div>
+
+                          <div
+                            className="mt-0.5 truncate rounded bg-surface-container px-1.5 py-0.5 font-mono text-[10px] text-on-surface-variant"
+                            title={st.model || '—'}
+                          >
+                            {st.model || 'modèle interne'}
+                          </div>
+
+                          <div className="mt-2 flex items-center justify-between font-mono text-[10px] tabular-nums">
+                            <span className="font-semibold text-on-surface">
+                              {formatDuration(st.latency_ms)}
+                            </span>
+                            <span className="text-[9px] text-on-surface-variant">
+                              {st.tokens_per_sec > 0
+                                ? `${st.tokens_per_sec} tok/s`
+                                : st.tokens_out > 0
+                                  ? `${st.tokens_out} tok`
+                                  : `${pctOfTotal}%`}
+                            </span>
+                          </div>
+                        </button>
+                      </React.Fragment>
+                    );
+                  })}
+
+                  {/* Connexion finale cliquable → pop-up de la réponse finale */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const lastStep = steps[steps.length - 1];
+                      setPopup({
+                        fromLabel: lastStep?.label || 'Nexus',
+                        fromModel: lastStep?.model,
+                        toLabel: 'Réponse finale',
+                        handoffLabel: 'Sortie finale',
+                        latencyMs: lastStep?.latency_ms,
+                        tokensOut: lastStep?.tokens_out,
+                        primaryTitle: 'Réponse finale renvoyée à l’utilisateur',
+                        primaryMessage: tr.final_output || lastStep?.output_message || '—',
+                      });
+                    }}
+                    title="Cliquer pour voir la réponse finale"
+                    className="group flex shrink-0 flex-col items-center gap-1 px-0.5"
+                  >
+                    <span className="inline-flex items-center gap-1 rounded-full border border-success/40 bg-success/10 px-2 py-0.5 text-[9px] font-semibold text-success transition group-hover:bg-success group-hover:text-white">
+                      <MessageSquare className="h-2.5 w-2.5" />
+                      Sortie
+                    </span>
+                    <div className="flex items-center">
+                      <div className="h-0.5 w-6 rounded-full bg-success/50 transition group-hover:bg-success" />
+                      <ArrowRight className="-ml-1 h-3.5 w-3.5 text-success" />
+                    </div>
+                  </button>
+
+                  {/* Nœud Arrivée : Réponse */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const lastStep = steps[steps.length - 1];
+                      setPopup({
+                        fromLabel: lastStep?.label || 'Nexus',
+                        fromModel: lastStep?.model,
+                        toLabel: 'Réponse finale',
+                        handoffLabel: 'Sortie finale',
+                        primaryTitle: 'Réponse finale renvoyée à l’utilisateur',
+                        primaryMessage: tr.final_output || lastStep?.output_message || '—',
+                      });
+                    }}
+                    title="Cliquer pour lire la réponse finale"
+                    className="flex w-[104px] shrink-0 flex-col items-center rounded-xl border border-success/40 bg-surface-container-lowest/95 p-2.5 text-center shadow-sm transition hover:border-success hover:shadow"
+                  >
+                    <div className="flex h-7 w-7 items-center justify-center rounded-full bg-success/15 text-success">
+                      <Send className="h-3.5 w-3.5" />
+                    </div>
+                    <div className="mt-1 text-[10px] font-bold text-on-surface">Réponse</div>
+                    <div className="font-mono text-[9px] text-on-surface-variant">
+                      {(tr.final_output || '').length} car.
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              {/* Temps en dessous du graphe (barre proportionnelle + légende des temps) */}
+              {steps.length > 0 && (
+                <div className="border-t border-outline-variant/60 bg-surface-container-low/40 px-4 py-2.5">
+                  <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-surface-container-high p-0.5 gap-0.5">
+                    {steps.map((st, i) => {
+                      const style = getRoleStyle(st.role);
+                      const rawPct =
+                        sumStepsMs > 0
+                          ? ((st.latency_ms || 0) / sumStepsMs) * 100
+                          : 100 / steps.length;
+                      return (
+                        <div
+                          key={`bar-${tr.id}-${i}`}
+                          title={`${st.label} (${st.model || st.role}) : ${formatDuration(st.latency_ms)} (${Math.round(rawPct)} %)`}
+                          style={{ width: `${Math.max(6, rawPct)}%` }}
+                          className={`h-full rounded-full ${style.bar}`}
+                        />
+                      );
+                    })}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
+                      {steps.map((st, i) => {
+                        const style = getRoleStyle(st.role);
+                        const pct =
+                          sumStepsMs > 0
+                            ? Math.round(((st.latency_ms || 0) / sumStepsMs) * 100)
+                            : Math.round(100 / steps.length);
+                        return (
+                          <span
+                            key={`tm-${tr.id}-${i}`}
+                            className="inline-flex items-center gap-1.5 text-[10px] text-on-surface-variant"
+                          >
+                            <span className={`h-2 w-2 rounded-full ${style.dot}`} />
+                            <span className="font-medium text-on-surface">{st.label}</span>
+                            {st.model && (
+                              <span className="font-mono text-[9px] text-on-surface-variant/80">
+                                ({st.model})
+                              </span>
+                            )}
+                            <span className="font-mono font-semibold text-on-surface">
+                              {formatDuration(st.latency_ms)}
+                            </span>
+                            <span className="font-mono text-[9px]">({pct}%)</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                    <span className="font-mono text-[10px] font-semibold text-on-surface">
+                      Total : {formatDuration(tr.total_latency_ms)}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </article>
+          );
+        })}
+      </div>
+
+      {/* Pop-up des prompts / messages intermédiaires au clic sur une connexion */}
+      {popup && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPopup(null)}
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[80vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-outline-variant bg-surface-container-lowest text-on-surface shadow-2xl"
+          >
+            {/* En-tête du pop-up de connexion */}
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-outline-variant bg-surface-container-low/80 px-4 py-3">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-primary/30 bg-primary/10 text-primary">
+                  <MessageSquare className="h-3.5 w-3.5" />
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-on-surface">
+                  <span>{popup.fromLabel}</span>
+                  {popup.fromModel && (
+                    <span className="rounded bg-surface-container px-1.5 py-0.5 font-mono text-[10px] font-normal text-on-surface-variant">
+                      {popup.fromModel}
+                    </span>
+                  )}
+                  <ArrowRight className="h-3.5 w-3.5 text-primary" />
+                  <span>{popup.toLabel}</span>
+                  {popup.toModel && (
+                    <span className="rounded bg-surface-container px-1.5 py-0.5 font-mono text-[10px] font-normal text-on-surface-variant">
+                      {popup.toModel}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {typeof popup.latencyMs === 'number' && popup.latencyMs > 0 && (
+                  <span className="rounded border border-outline-variant bg-surface-container px-1.5 py-0.5 font-mono text-[10px] text-on-surface-variant">
+                    {formatDuration(popup.latencyMs)}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPopup(null)}
+                  aria-label="Fermer"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md text-on-surface-variant transition hover:bg-surface-container hover:text-on-surface"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Contenu des messages échangés */}
+            <div className="flex-1 space-y-3 overflow-y-auto p-4">
+              <div className="overflow-hidden rounded-xl border border-outline-variant bg-surface-container-low/40">
+                <div className="flex items-center justify-between border-b border-outline-variant/60 bg-surface-container-low px-3 py-2">
+                  <span className="text-[11px] font-semibold text-on-surface">
+                    {popup.primaryTitle}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('primary', popup.primaryMessage)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-on-surface-variant hover:bg-surface-container hover:text-on-surface"
+                  >
+                    {copiedKey === 'primary' ? (
+                      <Check className="h-3 w-3 text-success" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    Copier
+                  </button>
+                </div>
+                <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words p-3 font-mono text-[11px] leading-relaxed text-on-surface">
+                  {popup.primaryMessage}
+                </pre>
+              </div>
+
+              {popup.secondaryTitle && popup.secondaryMessage && (
+                <div className="overflow-hidden rounded-xl border border-outline-variant bg-surface-container-low/40">
+                  <div className="flex items-center justify-between border-b border-outline-variant/60 bg-surface-container-low px-3 py-2">
+                    <span className="text-[11px] font-semibold text-on-surface">
+                      {popup.secondaryTitle}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('secondary', popup.secondaryMessage || '')}
                       className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-on-surface-variant hover:bg-surface-container hover:text-on-surface"
                     >
-                      {copiedKey === `out-${safeStepIdx}` ? (
+                      {copiedKey === 'secondary' ? (
                         <Check className="h-3 w-3 text-success" />
                       ) : (
                         <Copy className="h-3 w-3" />
@@ -758,57 +697,14 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                       Copier
                     </button>
                   </div>
-                  <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words p-3 font-mono text-[11px] leading-relaxed text-on-surface">
-                    {activeStep.output_message || activeStep.error || '—'}
+                  <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words p-3 font-mono text-[11px] leading-relaxed text-on-surface">
+                    {popup.secondaryMessage}
                   </pre>
                 </div>
-              </div>
-            ) : (
-              /* Fil chronologique complet des échanges inter-modèles */
-              <div className="space-y-3">
-                {steps.map((st, idx) => {
-                  const style = getRoleStyle(st.role);
-                  const RoleIcon = style.Icon;
-                  const targetLabel =
-                    idx < steps.length - 1 ? steps[idx + 1]?.label : 'Réponse finale utilisateur';
-                  return (
-                    <div
-                      key={`thread-${st.node_id}-${idx}`}
-                      className="relative rounded-xl border border-outline-variant bg-surface-container-low/40 p-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-outline-variant/50">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${style.badge}`}
-                          >
-                            <RoleIcon className="h-3 w-3" />
-                            {idx + 1}. {st.label}
-                          </span>
-                          <span className="font-mono text-[10px] text-on-surface-variant">
-                            {st.model || st.role}
-                          </span>
-                          <span className="inline-flex items-center gap-1 text-[10px] text-on-surface-variant">
-                            <ArrowRight className="h-3 w-3 text-primary" />
-                            <span>{targetLabel}</span>
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 font-mono text-[10px] text-on-surface-variant">
-                          <span className="font-semibold text-on-surface">
-                            {formatDuration(st.latency_ms)}
-                          </span>
-                          {st.tokens_out > 0 && <span>{st.tokens_out} tok</span>}
-                        </div>
-                      </div>
-                      <pre className="mt-2 max-h-44 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-on-surface">
-                        {st.output_message || st.error || '—'}
-                      </pre>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </section>
+        </div>
       )}
     </div>
   );

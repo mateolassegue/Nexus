@@ -562,7 +562,7 @@ export const CockpitPage: React.FC = () => {
   return (
     <div className="relative flex flex-col bg-surface text-on-surface lg:h-[calc(100vh-3.5rem)] lg:overflow-hidden">
       {toast && (
-        <div className="fixed left-40 top-3 z-50 flex max-w-md items-center gap-2 rounded-md border border-outline-variant bg-surface-container-low/95 px-3 py-1.5 text-[11px] font-medium text-on-surface shadow-lg backdrop-blur-md">
+        <div className="fixed right-5 top-16 z-50 flex max-w-md items-center gap-2 rounded-lg border border-outline-variant bg-surface-container-low/95 px-3.5 py-2 text-[11px] font-medium text-on-surface shadow-xl backdrop-blur-md">
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
           <span className="truncate">{toast}</span>
         </div>
