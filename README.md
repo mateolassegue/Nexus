@@ -6,7 +6,7 @@ Plateforme web unifiée, sobre et sécurisée (multi-tenant) pour **piloter, vis
 
 ## Déploiement 1-ligne (Linux, macOS, Windows)
 
-Une seule commande clone, installe les dépendances isolées, compile l'interface, détecte le matériel, démarre Ollama si présent, détecte l'IP de l'appareil et lance le serveur web sur le **premier port libre** (port `80` en priorité → `http://<IP>`, puis bascule automatique `8000 → 8080 → 8088 → 8888 → 3000 → 5000 → 9000`).
+Une seule commande installe automatiquement **tous les prérequis** (`Git`, `Python 3`, `Node.js/npm`, `zstd`/`pciutils` et **Ollama**), clone le dépôt, crée l'environnement Python isolé, compile l'interface, détecte le matériel, démarre Ollama avec un profil mémoire adapté, détecte l'IP de l'appareil et lance le serveur web sur le **premier port libre** (port `80` en priorité → `http://<IP>`, puis bascule automatique `8000 → 8080 → 8088 → 8888 → 3000 → 5000 → 9000`).
 
 ### Linux / macOS
 ```sh
@@ -23,6 +23,7 @@ irm https://raw.githubusercontent.com/mateolassegue/Nexus/main/install-nexus.ps1
 python3 nexus.py
 # Options utiles :
 # python3 nexus.py --check                             # Diagnostic matériel + IP/port sans lancer
+# python3 nexus.py --install-only                      # Installer tout (venv, frontend, Ollama) sans lancer le serveur
 # python3 nexus.py --port 8080                         # Forcer un port prioritaire
 # python3 nexus.py --memory-mode manual --memory-limit 16 --storage-mode manual --storage-limit 50
 ```

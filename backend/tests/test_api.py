@@ -919,3 +919,54 @@ def test_user_memory_persistence_and_web_search_helpers(tmp_path):
         "agent-reasoner",
         "fast-path:logic-reasoning",
     )
+
+
+def test_installer_auto_installs_ollama_and_prereqs(monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    nexus_py = root / "nexus.py"
+    spec = importlib.util.spec_from_file_location("nexus_installer_check", str(nexus_py))
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    # 1. Vérifie que les scripts d'installation 1-ligne incluent bien l'auto-installation d'Ollama et Node.js
+    sh_src = (root / "install-nexus.sh").read_text(encoding="utf-8")
+    ps1_src = (root / "install-nexus.ps1").read_text(encoding="utf-8")
+    assert "ollama.com/install.sh" in sh_src
+    assert "zstd" in sh_src and "pciutils" in sh_src
+    assert "nodejs" in sh_src or "nodesource" in sh_src
+    assert "Ollama.Ollama" in ps1_src
+    assert "OpenJS.NodeJS.LTS" in ps1_src
+
+    # 2. Vérifie les nouvelles options CLI (--install-only, --no-install-deps)
+    monkeypatch.setattr(sys, "argv", ["nexus.py", "--install-only", "--no-install-deps"])
+    parsed = mod.parse_args()
+    assert parsed.install_only is True
+    assert parsed.no_install_deps is True
+
+    # 3. Vérifie ensure_ollama_installed() : appelle le script officiel Linux quand ollama est absent
+    calls = []
+    state = {"installed": False}
+
+    def fake_find():
+        return "/usr/local/bin/ollama" if state["installed"] else None
+
+    def fake_run(cmd, check=False, **kwargs):
+        calls.append(cmd)
+        if any("ollama.com/install.sh" in str(c) for c in cmd):
+            state["installed"] = True
+        return type("P", (), {"returncode": 0})()
+
+    monkeypatch.setattr(mod, "_find_ollama_bin", fake_find)
+    monkeypatch.setattr(mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(mod, "_ensure_linux_packages", lambda pkgs: calls.append(["pkgs", *pkgs]) or True)
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+    found = mod.ensure_ollama_installed()
+    assert found == "/usr/local/bin/ollama"
+    assert any(any("ollama.com/install.sh" in str(x) for x in c) for c in calls)
+

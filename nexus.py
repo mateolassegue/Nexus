@@ -3,12 +3,13 @@
 
 Une seule commande (`python3 nexus.py`) pour :
   1. Scanner dynamiquement la machine (RAM libre, VRAM GPU, espace disque).
-  2. Préparer automatiquement .env, le venv Python isolé et le build frontend React.
-  3. Démarrer Ollama en arrière-plan (si installé) avec un profil mémoire adapté.
-  4. Détecter l'IP LAN de l'appareil et choisir automatiquement le premier port libre
+  2. Installer automatiquement les prérequis manquants (Node.js/npm, Ollama + zstd/pciutils).
+  3. Préparer automatiquement .env, le venv Python isolé et le build frontend React.
+  4. Démarrer Ollama en arrière-plan avec un profil mémoire adapté.
+  5. Détecter l'IP LAN de l'appareil et choisir automatiquement le premier port libre
      (essaie le port 80 pour un accès direct sur http://<IP>, puis bascule sur une
      liste ordonnée de ports de secours si occupé ou non privilégié).
-  5. Lancer le serveur web unifié (API FastAPI + Frontend compilé).
+  6. Lancer le serveur web unifié (API FastAPI + Frontend compilé).
 """
 
 from __future__ import annotations
@@ -350,13 +351,135 @@ def ensure_python_venv() -> Path:
     return vpy
 
 
-def ensure_frontend_build(rebuild: bool = False, keep_node_modules: bool = False) -> None:
+def _is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _run_privileged(cmd: List[str], check: bool = True) -> int:
+    """Exécute une commande système (avec sudo sur Linux/macOS si non-root)."""
+    full_cmd = list(cmd)
+    if os.name != "nt" and not _is_root() and shutil.which("sudo"):
+        full_cmd = ["sudo", *full_cmd]
+    proc = subprocess.run(full_cmd, check=False)
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, full_cmd)
+    return proc.returncode
+
+
+def _ensure_linux_packages(packages: List[str]) -> bool:
+    """Installe les paquets système manquants sur Linux via le gestionnaire natif."""
+    if platform.system() != "Linux" or not packages:
+        return False
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    if shutil.which("apt-get"):
+        prefix = [] if _is_root() else (["sudo"] if shutil.which("sudo") else [])
+        subprocess.run([*prefix, "apt-get", "update", "-qq"], env=env, check=False)
+        res = subprocess.run(
+            [*prefix, "apt-get", "install", "-y", "-qq", *packages],
+            env=env,
+            check=False,
+        )
+        return res.returncode == 0
+    if shutil.which("dnf"):
+        return _run_privileged(["dnf", "install", "-y", "-q", *packages], check=False) == 0
+    if shutil.which("yum"):
+        return _run_privileged(["yum", "install", "-y", "-q", *packages], check=False) == 0
+    if shutil.which("pacman"):
+        return _run_privileged(["pacman", "-Sy", "--noconfirm", "--needed", *packages], check=False) == 0
+    if shutil.which("zypper"):
+        return _run_privileged(["zypper", "--non-interactive", "install", *packages], check=False) == 0
+    if shutil.which("apk"):
+        return _run_privileged(["apk", "add", "--no-cache", *packages], check=False) == 0
+    return False
+
+
+def _prepend_to_path(directory: Path) -> None:
+    if not directory.is_dir():
+        return
+    dir_str = str(directory)
+    current = os.environ.get("PATH", "")
+    parts = current.split(os.pathsep) if current else []
+    if dir_str not in parts:
+        os.environ["PATH"] = f"{dir_str}{os.pathsep}{current}" if current else dir_str
+
+
+def _find_npm_bin() -> Optional[str]:
+    names = ["npm.cmd", "npm"] if os.name == "nt" else ["npm"]
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    extra_dirs: List[Path] = []
+    if os.name == "nt":
+        for env_var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_var)
+            if base:
+                extra_dirs.append(Path(base) / "nodejs")
+    else:
+        extra_dirs.extend([
+            Path("/usr/local/bin"),
+            Path("/usr/bin"),
+            Path("/opt/homebrew/bin"),
+            Path("/tools/node/bin"),
+        ])
+    for d in extra_dirs:
+        for name in names:
+            cand = d / name
+            if cand.is_file():
+                _prepend_to_path(d)
+                return str(cand)
+    return None
+
+
+def ensure_nodejs_installed() -> Optional[str]:
+    """Vérifie la présence de Node.js/npm et l'installe automatiquement si absent."""
+    npm_cmd = _find_npm_bin()
+    if npm_cmd:
+        return npm_cmd
+
+    system = platform.system()
+    print("[Nexus] Node.js / npm introuvable — installation automatique...")
+    try:
+        if system == "Linux":
+            if shutil.which("apt-get"):
+                _ensure_linux_packages(["ca-certificates", "curl", "gnupg"])
+                prefix = "" if _is_root() else ("sudo -E " if shutil.which("sudo") else "")
+                subprocess.run(
+                    ["sh", "-c", f"curl -fsSL https://deb.nodesource.com/setup_20.x | {prefix}bash -"],
+                    check=False,
+                )
+                if not _ensure_linux_packages(["nodejs"]):
+                    _ensure_linux_packages(["nodejs", "npm"])
+            else:
+                _ensure_linux_packages(["nodejs", "npm"])
+        elif system == "Darwin":
+            if shutil.which("brew"):
+                subprocess.run(["brew", "install", "node"], check=False)
+        elif system == "Windows":
+            if shutil.which("winget"):
+                subprocess.run(
+                    [
+                        "winget", "install", "-e", "--id", "OpenJS.NodeJS.LTS",
+                        "--accept-package-agreements", "--accept-source-agreements",
+                    ],
+                    check=False,
+                )
+    except Exception as exc:
+        print(f"[Nexus] Échec de l'installation automatique de Node.js : {exc}")
+
+    return _find_npm_bin()
+
+
+def ensure_frontend_build(rebuild: bool = False, keep_node_modules: bool = False, auto_install_deps: bool = True) -> None:
     """Compile le frontend React dans frontend/dist si absent ou demandé, puis libère l'espace build."""
     dist_index = FRONTEND_DIR / "dist" / "index.html"
     if dist_index.is_file() and not rebuild:
         return
 
-    npm_cmd = shutil.which("npm.cmd") if os.name == "nt" else shutil.which("npm")
+    npm_cmd = _find_npm_bin()
+    if not npm_cmd and auto_install_deps:
+        npm_cmd = ensure_nodejs_installed()
     if not npm_cmd:
         if dist_index.is_file():
             return
@@ -398,9 +521,86 @@ def _parallel_slots_for_tier(tier_id: str) -> int:
     }.get(tier_id, 2)
 
 
-def ensure_ollama_running(max_models: int, num_parallel: int = 2) -> bool:
-    """Démarre Ollama en arrière-plan si installé et pas encore lancé."""
-    if not shutil.which("ollama"):
+def _find_ollama_bin() -> Optional[str]:
+    """Localise le binaire ollama dans PATH ou dans les emplacements standards."""
+    found = shutil.which("ollama")
+    if found:
+        return found
+    candidates: List[Path] = []
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.append(Path(local_app) / "Programs" / "Ollama" / "ollama.exe")
+        prog_files = os.environ.get("ProgramFiles", "")
+        if prog_files:
+            candidates.append(Path(prog_files) / "Ollama" / "ollama.exe")
+    else:
+        candidates.extend([
+            Path("/usr/local/bin/ollama"),
+            Path("/usr/bin/ollama"),
+            Path("/opt/homebrew/bin/ollama"),
+            Path.home() / ".local" / "bin" / "ollama",
+        ])
+    for cand in candidates:
+        if cand.is_file():
+            _prepend_to_path(cand.parent)
+            return str(cand)
+    return None
+
+
+def ensure_ollama_installed() -> Optional[str]:
+    """Installe automatiquement Ollama (et zstd/pciutils sur Linux) s'il n'est pas encore présent."""
+    ollama_bin = _find_ollama_bin()
+    if ollama_bin:
+        return ollama_bin
+
+    system = platform.system()
+    print("[Nexus] Ollama introuvable — installation automatique d'Ollama...")
+    try:
+        if system == "Linux":
+            missing_pkgs = []
+            if not shutil.which("curl"):
+                missing_pkgs.append("curl")
+            if not shutil.which("zstd"):
+                missing_pkgs.append("zstd")
+            if not shutil.which("lspci"):
+                missing_pkgs.append("pciutils")
+            if missing_pkgs:
+                print(f"[Nexus] Installation des prérequis système pour Ollama ({', '.join(missing_pkgs)})...")
+                _ensure_linux_packages(missing_pkgs)
+            subprocess.run(
+                ["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"],
+                check=True,
+            )
+        elif system == "Darwin":
+            if shutil.which("brew"):
+                subprocess.run(["brew", "install", "ollama"], check=True)
+            else:
+                print("[Nexus] Homebrew introuvable sur macOS : installez Ollama depuis https://ollama.com/download")
+        elif system == "Windows":
+            if shutil.which("winget"):
+                subprocess.run(
+                    [
+                        "winget", "install", "-e", "--id", "Ollama.Ollama",
+                        "--accept-package-agreements", "--accept-source-agreements",
+                    ],
+                    check=True,
+                )
+            else:
+                print("[Nexus] winget introuvable : installez Ollama depuis https://ollama.com/download")
+    except Exception as exc:
+        print(f"[Nexus] ATTENTION : échec de l'installation automatique d'Ollama : {exc}")
+
+    ollama_bin = _find_ollama_bin()
+    if ollama_bin:
+        print(f"[Nexus] Ollama installé avec succès ({ollama_bin}).")
+    return ollama_bin
+
+
+def ensure_ollama_running(max_models: int, num_parallel: int = 2, auto_install: bool = True) -> bool:
+    """Installe (si besoin) et démarre Ollama en arrière-plan avec un profil mémoire adapté."""
+    ollama_bin = ensure_ollama_installed() if auto_install else _find_ollama_bin()
+    if not ollama_bin:
         return False
     try:
         with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1.5) as resp:
@@ -420,13 +620,13 @@ def ensure_ollama_running(max_models: int, num_parallel: int = 2) -> bool:
     log_path = Path(os.environ.get("TEMP", "/tmp")) / "nexus-ollama.log"
     with open(log_path, "ab") as log_f:
         subprocess.Popen(
-            ["ollama", "serve"],
+            [ollama_bin, "serve"],
             stdout=log_f,
             stderr=log_f,
             env=env,
             start_new_session=(os.name != "nt"),
         )
-    for _ in range(10):
+    for _ in range(30):
         time.sleep(0.5)
         try:
             with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1.0) as resp:
@@ -459,7 +659,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skip-build", action="store_true", help="Ne pas compiler le frontend")
     p.add_argument("--rebuild", action="store_true", help="Forcer la recompilation du frontend")
     p.add_argument("--keep-node-modules", action="store_true", help="Conserver frontend/node_modules après la compilation (dev)")
-    p.add_argument("--no-ollama", action="store_true", help="Ne pas démarrer Ollama automatiquement")
+    p.add_argument("--no-ollama", action="store_true", help="Ne pas installer ni démarrer Ollama automatiquement")
+    p.add_argument("--no-install-deps", action="store_true", help="Ne pas installer automatiquement les dépendances système (Node.js, Ollama)")
+    p.add_argument("--install-only", action="store_true", help="Installer toutes les dépendances (venv, frontend, Ollama) et quitter sans lancer le serveur web")
     p.add_argument("--open", dest="open_browser", action="store_true", help="Ouvrir le navigateur automatiquement")
     p.add_argument("--check", action="store_true", help="Afficher le diagnostic matériel/réseau et quitter sans démarrer le serveur")
     return p.parse_args()
@@ -513,15 +715,28 @@ def main() -> int:
     if args.check:
         return 0
 
-    # 3. Auto-configuration & build
+    # 3. Auto-configuration, installation des prérequis & build
+    auto_install_deps = not args.no_install_deps
     ensure_backend_env(embedding_model=str(tier["embed"]))
     apply_initial_resource_policy(args)
     vpy = ensure_python_venv()
     if not args.skip_build:
-        ensure_frontend_build(rebuild=args.rebuild, keep_node_modules=args.keep_node_modules)
+        ensure_frontend_build(
+            rebuild=args.rebuild,
+            keep_node_modules=args.keep_node_modules,
+            auto_install_deps=auto_install_deps,
+        )
     if not args.no_ollama:
-        ollama_ok = ensure_ollama_running(max_models, num_parallel=num_parallel)
+        ollama_ok = ensure_ollama_running(
+            max_models,
+            num_parallel=num_parallel,
+            auto_install=auto_install_deps,
+        )
         print(f"[Nexus] Ollama local : {'en ligne (127.0.0.1:11434)' if ollama_ok else 'non détecté (installez Ollama : https://ollama.com)'}")
+
+    if args.install_only:
+        print("\n✅ Installation complète Nexus terminée (mode --install-only).\n")
+        return 0
 
     # 4. Lancement du serveur web unifié (API + Frontend compilé)
     env = os.environ.copy()
