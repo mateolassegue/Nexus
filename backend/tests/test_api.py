@@ -1479,6 +1479,18 @@ def test_orchestrator_spelling_protection_for_code_paths_and_urls():
     assert parsed_args["path"] == "calculator.py"
     assert '"""Docstring."""' in parsed_args["content"]
 
+    # Cas réel encore plus vicieux : le modèle fusionne le """ d'ouverture JSON avec la docstring Python
+    merged_docstring_leak = (
+        '```json\n{\n  "name": "write_file",\n  "arguments": {\n    "path": "inventory.py",\n'
+        '    "content": """Gestion de stock."""\nimport sqlite3\n\ndef ok():\n    return True\n"""\n  }\n}\n```'
+    )
+    extracted2 = extract_openai_tool_calls({"content": merged_docstring_leak}, allowed_tool_names={"write_file"})
+    assert len(extracted2) == 1
+    parsed_args2 = json.loads(extracted2[0]["function"]["arguments"])
+    assert parsed_args2["path"] == "inventory.py"
+    assert parsed_args2["content"].startswith('"""Gestion de stock."""')
+    assert "import sqlite3" in parsed_args2["content"]
+
 
 
 

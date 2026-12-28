@@ -659,7 +659,11 @@ async def openai_text_completions(
             },
         }
         if payload.suffix:
+            # FIM natif Ollama (<|fim_prefix|> / <|fim_suffix|> / <|fim_middle|>)
             gen_req["suffix"] = payload.suffix
+        else:
+            # Continuation brute de code (évite le template chat instruct qui répond en prose)
+            gen_req["raw"] = True
         if payload.stop:
             gen_req["options"]["stop"] = [payload.stop] if isinstance(payload.stop, str) else list(payload.stop)
 

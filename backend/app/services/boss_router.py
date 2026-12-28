@@ -178,7 +178,7 @@ async def clean_prompt_spelling_via_boss(
                         "options": {
                             "temperature": 0.0,
                             "num_predict": min(512, max(64, len(masked) // 2 + 48)),
-                            "num_ctx": 2048,
+                            # Ne PAS forcer num_ctx=2048 : réutilise le slot chaud du Boss (évite 2 rechargements Ollama ~12 s/req !)
                         },
                     },
                 )

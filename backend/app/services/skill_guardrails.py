@@ -468,8 +468,23 @@ def normalize_ollama_messages_for_tools(
     return out
 
 
+_TRIPLE_FIELD_DOUBLE_RE = re.compile(r'(:\s*)"""([\s\S]*?)"""(?=\s*[,}])')
+_TRIPLE_FIELD_SINGLE_RE = re.compile(r"(:\s*)'''([\s\S]*?)'''(?=\s*[,}])")
 _TRIPLE_DOUBLE_QUOTE_RE = re.compile(r'(?<!\\)"""([\s\S]*?)(?<!\\)"""')
 _TRIPLE_SINGLE_QUOTE_RE = re.compile(r"(?<!\\)'''([\s\S]*?)(?<!\\)'''")
+
+
+def _clean_triple_quote_body(body: str, quote_seq: str) -> str:
+    esc = '\\"' if quote_seq == '"""' else "\\'"
+    raw_q = '"' if quote_seq == '"""' else "'"
+    cleaned = body.replace(esc, raw_q)
+    # Cas réel qwen2.5-coder : le modèle fusionne le """ d'ouverture JSON avec le """ de la docstring Python
+    # ex. "content": """Docstring."""\nimport sqlite3\n...\n"""
+    if cleaned.count(quote_seq) % 2 == 1:
+        first_line = cleaned.lstrip().splitlines()[0] if cleaned.strip() else ""
+        if first_line.endswith(quote_seq) and not first_line.startswith(quote_seq):
+            cleaned = quote_seq + cleaned
+    return cleaned
 
 
 def _normalize_python_multiline_in_json(text: str) -> str:
@@ -477,16 +492,24 @@ def _normalize_python_multiline_in_json(text: str) -> str:
     if '"""' not in text and "'''" not in text:
         return text
 
-    def _repl_double(m: re.Match[str]) -> str:
-        body = m.group(1).replace('\\"', '"')
-        return json.dumps(body, ensure_ascii=False)
-
-    def _repl_single(m: re.Match[str]) -> str:
-        body = m.group(1).replace("\\'", "'")
-        return json.dumps(body, ensure_ascii=False)
-
-    out = _TRIPLE_DOUBLE_QUOTE_RE.sub(_repl_double, text)
-    out = _TRIPLE_SINGLE_QUOTE_RE.sub(_repl_single, out)
+    dq = '"""'
+    sq = "'''"
+    out = _TRIPLE_FIELD_DOUBLE_RE.sub(
+        lambda m: m.group(1) + json.dumps(_clean_triple_quote_body(m.group(2), dq), ensure_ascii=False),
+        text,
+    )
+    out = _TRIPLE_FIELD_SINGLE_RE.sub(
+        lambda m: m.group(1) + json.dumps(_clean_triple_quote_body(m.group(2), sq), ensure_ascii=False),
+        out,
+    )
+    out = _TRIPLE_DOUBLE_QUOTE_RE.sub(
+        lambda m: json.dumps(_clean_triple_quote_body(m.group(1), dq), ensure_ascii=False),
+        out,
+    )
+    out = _TRIPLE_SINGLE_QUOTE_RE.sub(
+        lambda m: json.dumps(_clean_triple_quote_body(m.group(1), sq), ensure_ascii=False),
+        out,
+    )
     return out
 
 
