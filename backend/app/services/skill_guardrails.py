@@ -468,6 +468,43 @@ def normalize_ollama_messages_for_tools(
     return out
 
 
+_TRIPLE_DOUBLE_QUOTE_RE = re.compile(r'(?<!\\)"""([\s\S]*?)(?<!\\)"""')
+_TRIPLE_SINGLE_QUOTE_RE = re.compile(r"(?<!\\)'''([\s\S]*?)(?<!\\)'''")
+
+
+def _normalize_python_multiline_in_json(text: str) -> str:
+    """Convertit les chaînes Python triple-guillemets (\"\"\"...\"\"\") émises dans un JSON d'outil en JSON RFC-8259 valide."""
+    if '"""' not in text and "'''" not in text:
+        return text
+
+    def _repl_double(m: re.Match[str]) -> str:
+        body = m.group(1).replace('\\"', '"')
+        return json.dumps(body, ensure_ascii=False)
+
+    def _repl_single(m: re.Match[str]) -> str:
+        body = m.group(1).replace("\\'", "'")
+        return json.dumps(body, ensure_ascii=False)
+
+    out = _TRIPLE_DOUBLE_QUOTE_RE.sub(_repl_double, text)
+    out = _TRIPLE_SINGLE_QUOTE_RE.sub(_repl_single, out)
+    return out
+
+
+def _parse_relaxed_tool_json(raw: str) -> Any:
+    """Parse un JSON d'appel d'outil même si le modèle local a utilisé des triple-guillemets Python ou des fences."""
+    cleaned = strip_markdown_fence(raw or "").strip()
+    if not cleaned:
+        return None
+    for candidate in (cleaned, _normalize_python_multiline_in_json(cleaned)):
+        try:
+            return json.loads(candidate)
+        except Exception:
+            obj = _extract_first_json_object(candidate)
+            if obj is not None:
+                return obj
+    return None
+
+
 def _append_tool_call_from_dict(
     obj: Dict[str, Any],
     allowed_tool_names: Optional[set[str]],
@@ -551,10 +588,7 @@ def extract_openai_tool_calls(
     # 2. Blocs <tool_call>...</tool_call> ou <function_call>...</function_call> (multi-appels supportés)
     tag_matches = _TOOL_CALL_TAG_RE.findall(content)
     for block in tag_matches:
-        try:
-            parsed_blk = json.loads(block)
-        except Exception:
-            parsed_blk = _extract_first_json_object(block)
+        parsed_blk = _parse_relaxed_tool_json(block)
         if isinstance(parsed_blk, dict):
             _append_tool_call_from_dict(parsed_blk, allowed_tool_names, result)
         elif isinstance(parsed_blk, list):
@@ -564,21 +598,12 @@ def extract_openai_tool_calls(
     if result:
         return result
 
-    # 3. Fallback JSON tableau ou objet unique dans `content`
-    cleaned = strip_markdown_fence(content)
-    if cleaned.startswith("["):
-        try:
-            arr = json.loads(cleaned)
-            if isinstance(arr, list):
-                for item in arr:
-                    if isinstance(item, dict):
-                        _append_tool_call_from_dict(item, allowed_tool_names, result)
-        except Exception:
-            pass
-        if result:
-            return result
-
-    obj = _extract_first_json_object(content)
-    if obj:
-        _append_tool_call_from_dict(obj, allowed_tool_names, result)
+    # 3. Fallback JSON tableau ou objet unique dans `content` (supporte aussi les triple-guillemets Python)
+    parsed_any = _parse_relaxed_tool_json(content)
+    if isinstance(parsed_any, list):
+        for item in parsed_any:
+            if isinstance(item, dict):
+                _append_tool_call_from_dict(item, allowed_tool_names, result)
+    elif isinstance(parsed_any, dict):
+        _append_tool_call_from_dict(parsed_any, allowed_tool_names, result)
     return result

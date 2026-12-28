@@ -1465,6 +1465,20 @@ def test_orchestrator_spelling_protection_for_code_paths_and_urls():
     assert _compute_ollama_num_ctx([{"role": "user", "content": "hello"}], model="qwen2.5-coder:32b") == 8192
     assert _format_trace_prompt_display("<system_notification>\nShell exited 1\n</system_notification>") == "🔔 Notification IDE : Shell exited 1"
 
+    # Extraction robuste d'un appel d'outil contenant des triple-guillemets Python (cas réel qwen2.5-coder:14b)
+    from app.services.skill_guardrails import extract_openai_tool_calls
+
+    triple_quote_leak = (
+        '```json\n{\n  "name": "write_file",\n  "arguments": {\n    "path": "calculator.py",\n'
+        '    "content": """\\"\\"\\"Docstring.\\"\\"\\"\\n\\ndef add(a, b):\\n    return a + b\\n"""\n  }\n}\n```'
+    )
+    extracted = extract_openai_tool_calls({"content": triple_quote_leak}, allowed_tool_names={"write_file"})
+    assert len(extracted) == 1
+    assert extracted[0]["function"]["name"] == "write_file"
+    parsed_args = json.loads(extracted[0]["function"]["arguments"])
+    assert parsed_args["path"] == "calculator.py"
+    assert '"""Docstring."""' in parsed_args["content"]
+
 
 
 
