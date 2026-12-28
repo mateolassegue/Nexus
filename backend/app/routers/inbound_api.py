@@ -92,12 +92,13 @@ def _compute_ollama_num_ctx(
     est_tokens = (raw_chars // 3) + 2048
     low_m = (model or "").lower()
     is_heavy = any(tag in low_m for tag in (":24b", ":27b", ":30b", ":32b", ":70b"))
-    base_ctx = 16384 if is_heavy else 32768
+    base_ctx = 8192 if is_heavy else 32768
     max_ctx = 32768 if is_heavy else 65536
     if est_tokens <= base_ctx:
         return base_ctx
-    # Arrondi au palier 8k supérieur dans la limite du modèle
-    needed = ((est_tokens + 8191) // 8192) * 8192
+    # Arrondi au palier 4k (modèles lourds) ou 8k supérieur dans la limite du modèle
+    step = 4096 if is_heavy else 8192
+    needed = ((est_tokens + step - 1) // step) * step
     return min(max_ctx, max(base_ctx, needed))
 
 
@@ -1249,6 +1250,23 @@ def _live_orchestrated_sse_response(
                     ]
                     ollama_msgs = _replace_last_user_message_text(ollama_msgs, dispatched_prompt_sse)
 
+                    # Garde-fou VRAM+contexte : si le modèle lourd déborde la VRAM GPU avec ce contexte, relais 100 % GPU Boss
+                    eff_ctx_a = _compute_ollama_num_ctx(ollama_msgs, model=used_model)
+                    if (
+                        not payload_model_override
+                        and used_model != boss_now
+                        and boss_now
+                        and (not avail or boss_now in avail)
+                        and not model_fits_vram_with_context(used_model, eff_ctx_a)
+                        and model_fits_vram_with_context(boss_now, eff_ctx_a)
+                    ):
+                        yield emit_status(
+                            f"⚡ **Protection VRAM GPU** — Contexte {eff_ctx_a} tok > VRAM pour `{used_model}` → relais rapide 100 % GPU (`{boss_now}`)\n",
+                            model_label_out,
+                        )
+                        used_model = boss_now
+                        eff_ctx_a = _compute_ollama_num_ctx(ollama_msgs, model=used_model)
+
                     # Information claire sur la stratégie GPU (parallèle vs relais exclusif)
                     is_heavy = needs_exclusive_vram_relay(boss_now, used_model)
                     if is_heavy:
@@ -1272,7 +1290,7 @@ def _live_orchestrated_sse_response(
                         "options": {
                             "temperature": resolved_ag["temperature"],
                             "num_predict": max(eff_max_tokens, 2048) if use_deep_think else eff_max_tokens,
-                            "num_ctx": _compute_ollama_num_ctx(ollama_msgs, model=used_model),
+                            "num_ctx": eff_ctx_a,
                         },
                     }
                     if need_json:
@@ -2303,8 +2321,24 @@ async def openai_chat_completions(
                     async with vram_coordinator.acquire(used_model, boss_ref_m1):
                         r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
                         if r.status_code == 400 and "context length" in r.text.lower():
-                            retry_ctx = min(131072, max(eff_num_ctx * 2, 65536))
-                            if retry_ctx > eff_num_ctx:
+                            retry_ctx = min(131072, max(eff_num_ctx * 2, 32768))
+                            switched_for_ctx = False
+                            if (
+                                not is_explicit_model_req
+                                and boss_ref_m1
+                                and used_model != boss_ref_m1
+                                and (not avail or boss_ref_m1 in avail)
+                                and not model_fits_vram_with_context(used_model, retry_ctx)
+                                and model_fits_vram_with_context(boss_ref_m1, retry_ctx)
+                            ):
+                                fallback_note = f" (contexte réel > {eff_num_ctx} tok → relais 100 % GPU {boss_ref_m1})"
+                                used_model = boss_ref_m1
+                                dispatched_node_id = "boss-orchestrator"
+                                dispatched_agent_label = "Orchestrateur"
+                                dispatched_step_role = "boss"
+                                ollama_req["model"] = used_model
+                                switched_for_ctx = True
+                            if retry_ctx > eff_num_ctx or switched_for_ctx:
                                 ollama_req["options"]["num_ctx"] = retry_ctx
                                 r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
                         if r.status_code == 400 and "does not support tools" in r.text.lower():

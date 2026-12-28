@@ -1448,8 +1448,11 @@ def test_orchestrator_spelling_protection_for_code_paths_and_urls():
     assert "Corrige cette fonction" in replaced
     assert "rename_chat" not in replaced
 
-    # Garde-fou VRAM+contexte : 32B @ 32K ne tient pas sur L4 22.5 Go, mais 9B @ 32K tient largement à 100 % GPU
+    # Garde-fou VRAM+contexte : 32B @ 8K tient sur L4 22.5 Go (100 % GPU), mais 16K/32K déborderait sur CPU
+    assert model_fits_vram_with_context("qwen2.5-coder:32b", 8192, vram_total_gb=22.5) is True
+    assert model_fits_vram_with_context("qwen2.5-coder:32b", 16384, vram_total_gb=22.5) is False
     assert model_fits_vram_with_context("qwen2.5-coder:32b", 32768, vram_total_gb=22.5) is False
+    assert model_fits_vram_with_context("deepseek-r1:14b", 32768, vram_total_gb=22.5) is True
     assert model_fits_vram_with_context("qwen3.5:9b-q4_K_M", 32768, vram_total_gb=22.5) is True
     assert model_fits_vram_with_context("qwen2.5-coder:32b", 32768, vram_total_gb=48.0) is True
 

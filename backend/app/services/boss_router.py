@@ -365,18 +365,23 @@ def model_fits_vram_with_context(
         return True  # Mode CPU/Apple unifié : pas de bascule VRAM dédiée
 
     weights_gb = estimate_model_size_gb(model_name)
-    # Estimation KV cache q8_0 : ~0.12 Go par 1K tokens pour un 32B, ~0.05 Go/1K pour un 9B-14B
+    # Estimation réaliste llama.cpp/Ollama : poids + buffers CUDA/graphe + cache KV q8_0/f16
+    # Un 32B (19 Go sur disque) + buffers CUDA (~1.2 Go) + KV (~0.18 Go/1K tok) atteint ~21.1 Go @ 8K
+    # et ~22.6 Go @ 16K (déborde un GPU 22.5 Go L4 sur RAM CPU et cause des ReadTimeout > 180 s).
     low_m = model_name.lower()
     if any(t in low_m for t in (":30b", ":32b", ":70b")):
-        kv_per_k = 0.14
+        kv_per_k = 0.18
+        cuda_overhead_gb = 1.2
     elif any(t in low_m for t in (":14b", ":24b", ":27b")):
-        kv_per_k = 0.08
+        kv_per_k = 0.10
+        cuda_overhead_gb = 0.9 if any(t in low_m for t in (":24b", ":27b")) else 0.6
     else:
-        kv_per_k = 0.04
+        kv_per_k = 0.05
+        cuda_overhead_gb = 0.6
     kv_gb = (max(4096, int(num_ctx)) / 1024.0) * kv_per_k
-    total_est = weights_gb + kv_gb
-    # Tolère jusqu'à 98 % de la VRAM GPU réelle (au-delà, Ollama déborde sur CPU et chute à 1-4 tok/s)
-    return total_est <= (vram_gb * 0.98)
+    total_est = weights_gb + cuda_overhead_gb + kv_gb
+    # Tolère jusqu'à 96 % de la VRAM GPU réelle (au-delà, Ollama déborde sur CPU et chute à 1-4 tok/s)
+    return total_est <= (vram_gb * 0.96)
 
 
 def needs_exclusive_vram_relay(
