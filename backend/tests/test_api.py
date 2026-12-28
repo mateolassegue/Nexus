@@ -1491,6 +1491,40 @@ def test_orchestrator_spelling_protection_for_code_paths_and_urls():
     assert parsed_args2["content"].startswith('"""Gestion de stock."""')
     assert "import sqlite3" in parsed_args2["content"]
 
+    # Détection des promesses sans appel d'outil & des correctifs collés en chat (tout en respectant « touche à rien »)
+    from app.services.skill_guardrails import is_promise_without_tool_call
+
+    assert is_promise_without_tool_call(
+        "D'accord, je vais ajouter les fonctionnalités demandées et mettre à jour les tests.",
+        "ajoute un filtre ?done=true sur GET /tasks",
+        {"read_file", "write_file", "run_command"},
+        has_tool_results=False,
+    ) is True
+    assert is_promise_without_tool_call(
+        "Nous devons corriger cela. Voici la correction :\n```python\ndef f(): return 1\n```",
+        "corrige orders.py",
+        {"read_file", "write_file", "run_command"},
+        has_tool_results=True,
+    ) is True
+    assert is_promise_without_tool_call(
+        "D'accord, je vais ajouter les fonctionnalités demandées.\n\n### Modifications\n```python\ndef x(): pass\n```",
+        "ajoute un endpoint PATCH /toggle",
+        {"read_file", "write_file", "run_command"},
+        has_tool_results=True,
+    ) is True
+    assert is_promise_without_tool_call(
+        "Le problème vient du format '12,50 €'. Nous devons modifier la fonction total_revenue pour gérer ce cas.",
+        "corrige parse_sales.py jusqu'à ce que pytest passe",
+        {"read_file", "write_file", "run_command"},
+        has_tool_results=True,
+    ) is True
+    assert is_promise_without_tool_call(
+        "Voici les 3 pires problèmes : MD5, SQLi, connexion non fermée.",
+        "c'est propre ca ? touche a rien dis moi juste les 3 pires problemes",
+        {"read_file", "write_file", "run_command"},
+        has_tool_results=False,
+    ) is False
+
 
 
 

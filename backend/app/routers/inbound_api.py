@@ -60,6 +60,7 @@ from app.services.skill_guardrails import (
     check_python_syntax,
     extract_openai_tool_calls,
     is_phantom_tool_json_leak,
+    is_promise_without_tool_call,
     normalize_ollama_messages_for_tools,
     replace_user_prose_preserving_wrappers,
     sanitize_tools_for_ollama,
@@ -2181,6 +2182,13 @@ async def openai_chat_completions(
             "RÈGLE DE LANGUE : réponds toujours dans la même langue que le dernier message utilisateur "
             "(ex. en français si l'utilisateur écrit en français), même si les instructions techniques ou schémas d'outils sont en anglais."
         )
+        if tool_names and payload.tool_choice != "none":
+            agent_role_parts.append(
+                "DISCIPLINE OUTILS : quand l'utilisateur demande de créer, modifier, corriger ou tester du code "
+                "(et sauf s'il demande explicitement de ne rien modifier), appelle immédiatement les outils disponibles "
+                "au lieu d'annoncer « je vais faire... » ou de coller le code corrigé uniquement dans le chat. "
+                "Lis les fichiers liés avant d'appeler une méthode d'un autre module."
+            )
         universal_directive = "\n".join(agent_role_parts)
 
         if not any(m.get("role") == "system" for m in ollama_msgs):
@@ -2428,6 +2436,37 @@ async def openai_chat_completions(
                         msg_obj = data.get("message") or {}
                         tcs = extract_openai_tool_calls(msg_obj, tool_names)
                         r_txt = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+
+                # Reprise automatique si le modèle promet d'agir (« D'accord, je vais ajouter... ») ou colle
+                # un bloc de code corrigé en chat au lieu d'invoquer directement l'outil d'écriture/exécution.
+                if (
+                    not tcs
+                    and r_txt
+                    and req_tools_for_ollama
+                    and is_promise_without_tool_call(r_txt, prompt, tool_names, has_tool_results=has_tool_results)
+                ):
+                    act_nudge = (
+                        "N'annonce pas l'action et ne colle pas uniquement le code dans le chat : "
+                        "appelle immédiatement l'outil approprié parmi "
+                        f"[{', '.join(sorted(tool_names)[:12])}] pour appliquer la modification ou exécuter les tests maintenant."
+                    )
+                    retry_act = dict(ollama_req)
+                    retry_act["messages"] = list(ollama_msgs) + [
+                        {"role": "assistant", "content": r_txt},
+                        {"role": "user", "content": act_nudge},
+                    ]
+                    async with vram_coordinator.acquire(used_model, boss_ref_m1):
+                        r_act = await client.post("http://127.0.0.1:11434/api/chat", json=retry_act)
+                    if r_act.status_code == 200:
+                        data_act = r_act.json()
+                        msg_act = data_act.get("message") or {}
+                        tcs_act = extract_openai_tool_calls(msg_act, tool_names)
+                        txt_act = strip_think_tags(msg_act.get("content") or msg_act.get("thinking") or "").strip()
+                        if tcs_act or txt_act:
+                            data = data_act
+                            msg_obj = msg_act
+                            tcs = tcs_act
+                            r_txt = txt_act
 
             t_in = int(data.get("prompt_eval_count") or 0)
             t_out = int(data.get("eval_count") or max(1, len(r_txt) // 4))

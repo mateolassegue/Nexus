@@ -345,6 +345,57 @@ def sanitize_tools_for_ollama(
     return clean_tools, valid_names
 
 
+_READONLY_USER_RE = re.compile(
+    r"(touche\s+[àa]\s+rien|ne\s+touche\s+[àa]\s+rien|sans\s+(?:app?el(?:er|[ée])\s+d['’]|utiliser\s+d['’])?outil|"
+    r"ne\s+modifi(?:e|ez)\s+(?:rien|pas)|do\s+not\s+(?:edit|modify|change|touch)|don['’]t\s+(?:edit|modify|touch)|"
+    r"just\s+explain|explique\s+(?:seulement|uniquement|juste))",
+    re.IGNORECASE,
+)
+_PROMISE_INTENT_RE = re.compile(
+    r"\b(je\s+vais\s+(?:maintenant\s+|donc\s+|tout\s+de\s+suite\s+)?(?:ajouter|modifier|corriger|cr[ée]er|mettre\s+[àa]\s+jour|"
+    r"lancer|ex[ée]cuter|v[ée]rifier|lire|regarder|impl[ée]menter|appliquer|d[ée]bugger|r[ée]parer|tester)|"
+    r"i(?:'ll|\s+will)\s+(?:now\s+)?(?:add|update|edit|fix|create|run|check|modify|implement|apply|test)|"
+    r"let\s+me\s+(?:add|update|edit|fix|create|run|check|modify|implement|apply|test))\b",
+    re.IGNORECASE,
+)
+_CODE_DUMP_FIX_RE = re.compile(
+    r"(voici\s+(?:la\s+correction|le\s+code\s+corrig[ée]|les?\s+modifications?)|"
+    r"nous\s+devons\s+(?:corriger|modifier|mettre\s+[àa]\s+jour|nous\s+assurer)|"
+    r"here\s+(?:is|are)\s+the\s+(?:fix|corrected|updated)|we\s+need\s+to\s+(?:fix|update|modify))",
+    re.IGNORECASE,
+)
+_WRITE_TOOL_HINTS = (
+    "write", "edit", "create", "replace", "patch", "apply", "save", "insert", "update_file",
+)
+
+
+def is_promise_without_tool_call(
+    content: str,
+    user_prompt: str,
+    allowed_tool_names: Optional[set[str]] = None,
+    has_tool_results: bool = False,
+) -> bool:
+    """Détecte quand un modèle local promet d'agir ou colle un correctif en chat au lieu d'appeler un outil disponible."""
+    txt = strip_think_tags(content or "").strip()
+    if not txt or not allowed_tool_names:
+        return False
+    if _READONLY_USER_RE.search(user_prompt or ""):
+        return False
+
+    has_write_tool = any(any(h in n.lower() for h in _WRITE_TOOL_HINTS) for n in allowed_tool_names)
+
+    # Cas 1 : annonce « D'accord, je vais ajouter/corriger... » (courte ou suivie d'un bloc de code collé en chat) sans appel d'outil
+    if _PROMISE_INTENT_RE.search(txt[:280]) and (len(txt) <= 340 or (has_write_tool and "```" in txt)):
+        return True
+
+    # Cas 2 : après un résultat d'outil (ex. pytest en échec), le modèle explique « Nous devons modifier/corriger... »
+    # ou colle tout le code corrigé en Markdown au lieu d'appeler write_file/edit
+    if has_tool_results and has_write_tool and _CODE_DUMP_FIX_RE.search(txt) and ("```" in txt or len(txt) <= 450):
+        return True
+
+    return False
+
+
 def is_phantom_tool_json_leak(content: str, allowed_tool_names: Optional[set[str]] = None) -> bool:
     """Détecte si un modèle a sorti en texte brut un faux appel d'outil JSON non valide (ex. rename_chat absent)."""
     raw = strip_think_tags(content or "").strip()
