@@ -32,6 +32,7 @@ from app.services.boss_router import (
     correct_prompt_for_dispatch,
     get_installed_models_cached,
     maybe_unload_boss_for_specialist,
+    model_fits_vram_with_context,
     needs_exclusive_vram_relay,
     route_request_via_boss,
     unload_ollama_model_quiet,
@@ -60,6 +61,7 @@ from app.services.skill_guardrails import (
     extract_openai_tool_calls,
     is_phantom_tool_json_leak,
     normalize_ollama_messages_for_tools,
+    replace_user_prose_preserving_wrappers,
     sanitize_tools_for_ollama,
     sanitize_user_message_for_model,
     strip_ide_wrapper_tags,
@@ -100,14 +102,17 @@ def _compute_ollama_num_ctx(
 
 
 def _replace_last_user_message_text(msgs: List[Dict[str, Any]], corrected_text: str) -> List[Dict[str, Any]]:
-    """Remplace le texte du dernier message `role: user` par la version corrigée (sans fautes) avant dispatch."""
+    """Remplace uniquement la prose du dernier message `role: user` en préservant fichiers/contexte IDE."""
     clean = (corrected_text or "").strip()
     if not clean or not msgs:
         return msgs
     out = [dict(m) for m in msgs]
     for idx in range(len(out) - 1, -1, -1):
         if out[idx].get("role") == "user" and str(out[idx].get("content") or "").strip():
-            out[idx]["content"] = clean
+            out[idx]["content"] = replace_user_prose_preserving_wrappers(
+                str(out[idx].get("content") or ""),
+                clean,
+            )
             break
     return out
 
@@ -1938,7 +1943,7 @@ async def openai_chat_completions(
     if not prompt.strip() and not any(m.get("role") == "tool" for m in raw_messages):
         raise HTTPException(status_code=400, detail="Aucun message utilisateur fourni.")
 
-    eff_max_tokens = payload.max_completion_tokens or payload.max_tokens or 1024
+    eff_max_tokens = payload.max_completion_tokens or payload.max_tokens or 4096
     has_tool_results = any(m.get("role") == "tool" for m in raw_messages)
     raw_has_tools = bool(sanitized_tools)
     # Ignore le pack d'outils natifs passifs injecté par Open WebUI v0.14+ (et le small-talk pur)
@@ -2127,15 +2132,35 @@ async def openai_chat_completions(
             )
             if dispatched_prompt != prompt:
                 ollama_msgs = _replace_last_user_message_text(ollama_msgs, dispatched_prompt)
+        # Directive universelle de langue + rôle réel de l'agent UI (compatible VS Code, Open WebUI, n8n, CLI, SDK)
+        agent_role_parts: List[str] = []
+        if dispatched_node_id != "boss-orchestrator" and dispatched_node_data:
+            ag_lbl = str(dispatched_node_data.get("label") or dispatched_agent_label).strip()
+            ag_role = str(dispatched_node_data.get("role") or "").strip()
+            ag_sys = str(dispatched_node_data.get("system_prompt") or "").strip()
+            if ag_lbl or ag_role or ag_sys:
+                agent_role_parts.append(f"Rôle actif Nexus ({ag_lbl}) : {ag_sys or ag_role}")
+        agent_role_parts.append(
+            "RÈGLE DE LANGUE : réponds toujours dans la même langue que le dernier message utilisateur "
+            "(ex. en français si l'utilisateur écrit en français), même si les instructions techniques ou schémas d'outils sont en anglais."
+        )
+        universal_directive = "\n".join(agent_role_parts)
+
         if not any(m.get("role") == "system" for m in ollama_msgs):
             tool_sys = (
                 "Tu es Nexus, un assistant orchestrateur IA local compatible VS Code, OpenAI API et outils externes. "
                 "RÈGLE IMPÉRATIVE : quand un outil fourni dans `tools` permet d'agir (lire, chercher, créer, modifier, exécuter ou tester), "
                 "appelle cet outil avec des arguments JSON réels extraits de la demande AVANT de répondre "
                 "(ne recopie JAMAIS le schéma JSON comme {\"type\":\"string\"} ; n'invente JAMAIS un outil absent de `tools`). "
-                "Si aucun outil n'est nécessaire ou dès que tu disposes des résultats (`role: tool`), réponds directement de manière claire et naturelle."
+                "Si aucun outil n'est nécessaire ou dès que tu disposes des résultats (`role: tool`), réponds directement de manière claire et naturelle.\n"
+                + universal_directive
             )
             ollama_msgs = [{"role": "system", "content": tool_sys}] + ollama_msgs
+        else:
+            for m in ollama_msgs:
+                if m.get("role") == "system":
+                    m["content"] = f"{m.get('content', '').rstrip()}\n\n{universal_directive}"
+                    break
 
         # Gestion standard de `tool_choice` OpenAI ("none", "auto", "required", ou {"type":"function","function":{"name":...}})
         tool_turns = sum(1 for m in raw_messages if m.get("role") == "tool")
@@ -2156,8 +2181,10 @@ async def openai_chat_completions(
             else:
                 req_tools_for_ollama = sanitized_tools
 
-        # Fallback automatique si le modèle spécialiste dispatché n'est pas installé dans Ollama
+        # Fallback automatique si le modèle spécialiste dispatché n'est pas installé OU déborde la VRAM GPU avec ce contexte
         boss_ref_m1 = boss_configured.strip()
+        is_explicit_model_req = bool(payload.nexus_model_override or (req_m and ":" in req_m))
+        eff_num_ctx = _compute_ollama_num_ctx(ollama_msgs, tools=req_tools_for_ollama, model=used_model)
         async with httpx.AsyncClient(timeout=180.0, verify=False, trust_env=False) as client:
             avail = await get_installed_models_cached(client)
             if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
@@ -2167,349 +2194,432 @@ async def openai_chat_completions(
                 dispatched_node_id = "boss-orchestrator"
                 dispatched_agent_label = "Orchestrateur"
                 dispatched_step_role = "boss"
+                eff_num_ctx = _compute_ollama_num_ctx(ollama_msgs, tools=req_tools_for_ollama, model=used_model)
+            elif (
+                not is_explicit_model_req
+                and used_model != boss_ref_m1
+                and boss_ref_m1
+                and (not avail or boss_ref_m1 in avail)
+                and not model_fits_vram_with_context(used_model, eff_num_ctx)
+                and model_fits_vram_with_context(boss_ref_m1, eff_num_ctx)
+            ):
+                wanted_model = used_model
+                used_model = boss_ref_m1
+                fallback_note = f" (contexte {eff_num_ctx} tok > VRAM GPU pour {wanted_model} → relais rapide 100 % GPU {used_model})"
+                dispatched_node_id = "boss-orchestrator"
+                dispatched_agent_label = "Orchestrateur"
+                dispatched_step_role = "boss"
+                eff_num_ctx = _compute_ollama_num_ctx(ollama_msgs, tools=req_tools_for_ollama, model=used_model)
 
-            eff_num_ctx = _compute_ollama_num_ctx(ollama_msgs, tools=req_tools_for_ollama, model=used_model)
-            ollama_req: Dict[str, Any] = {
-                "model": used_model,
-                "messages": ollama_msgs,
-                "stream": False,
-                "think": False,
-                "options": {
-                    "temperature": payload.temperature if payload.temperature is not None else 0.1,
-                    "num_predict": eff_max_tokens,
-                    "num_ctx": eff_num_ctx,
-                },
-            }
-            if req_tools_for_ollama:
-                ollama_req["tools"] = req_tools_for_ollama
+        ollama_req: Dict[str, Any] = {
+            "model": used_model,
+            "messages": ollama_msgs,
+            "stream": False,
+            "think": False,
+            "options": {
+                "temperature": payload.temperature if payload.temperature is not None else 0.1,
+                "num_predict": eff_max_tokens,
+                "num_ctx": eff_num_ctx,
+            },
+        }
+        if req_tools_for_ollama:
+            ollama_req["tools"] = req_tools_for_ollama
 
-            # Construit l'aperçu des outils entrants (résultats role: "tool" renvoyés par VS Code)
-            incoming_tool_steps: List[Dict[str, Any]] = []
-            if has_tool_results:
-                # Récupère les derniers retours d'outils depuis le dernier message assistant
-                for m_norm in reversed(ollama_msgs):
-                    if m_norm.get("role") == "tool":
-                        t_nm = str(m_norm.get("tool_name") or "outil")
-                        t_cid = str(m_norm.get("tool_call_id") or "")
-                        t_res = str(m_norm.get("content") or "")
-                        incoming_tool_steps.append(
-                            make_trace_step(
-                                index=0,
-                                node_id=f"tool-result-{t_nm}",
-                                label=f"Résultat : {t_nm}",
-                                role="tool",
-                                model="VS Code / OpenAI Tool",
-                                status="ok",
-                                input_message=f"call_id: {t_cid}" if t_cid else t_nm,
-                                output_message=t_res[:2000] if t_res else "(vide)",
-                                handoff_label=f"Résultat {t_nm}",
-                            )
-                        )
-                    elif m_norm.get("role") == "assistant":
-                        break
-                incoming_tool_steps.reverse()
-
-            if sync_live_tid:
-                m1_live: List[Dict[str, Any]] = []
-                for inc in incoming_tool_steps:
-                    inc["index"] = len(m1_live)
-                    m1_live.append(inc)
-                is_delegated_to_ui_agent = dispatched_node_id != "boss-orchestrator"
-                if is_delegated_to_ui_agent:
-                    m1_live.append(
+        # Construit l'aperçu des outils entrants (résultats role: "tool" renvoyés par le client)
+        incoming_tool_steps: List[Dict[str, Any]] = []
+        if has_tool_results:
+            for m_norm in reversed(ollama_msgs):
+                if m_norm.get("role") == "tool":
+                    t_nm = str(m_norm.get("tool_name") or "outil")
+                    t_cid = str(m_norm.get("tool_call_id") or "")
+                    t_res = str(m_norm.get("content") or "")
+                    incoming_tool_steps.append(
                         make_trace_step(
-                            index=len(m1_live),
-                            node_id="boss-router",
-                            label="Orchestrateur",
-                            role="boss",
-                            model=boss_ref_m1,
-                            latency_ms=int(boss_decision.get("routing_ms") or 0) if boss_decision else 0,
+                            index=0,
+                            node_id=f"tool-result-{t_nm}",
+                            label=f"Résultat : {t_nm}",
+                            role="tool",
+                            model="Outil IDE / OpenAI",
                             status="ok",
-                            input_message=prompt,
-                            output_message=(
-                                f"Dispatch → {dispatched_agent_label} ({used_model}){fallback_note}\n"
-                                f"Chaîne : {dispatched_chain.name if dispatched_chain else 'Direct'}\n"
-                                f"Outils disponibles ({len(tool_names)}) : {', '.join(sorted(tool_names)[:15])}"
-                            ),
-                            handoff_label=f"→ {dispatched_agent_label}",
+                            input_message=f"call_id: {t_cid}" if t_cid else t_nm,
+                            output_message=t_res[:2000] if t_res else "(vide)",
+                            handoff_label=f"Résultat {t_nm}",
                         )
                     )
+                elif m_norm.get("role") == "assistant":
+                    break
+            incoming_tool_steps.reverse()
+
+        if sync_live_tid:
+            m1_live: List[Dict[str, Any]] = []
+            for inc in incoming_tool_steps:
+                inc["index"] = len(m1_live)
+                m1_live.append(inc)
+            is_delegated_to_ui_agent = dispatched_node_id != "boss-orchestrator"
+            if is_delegated_to_ui_agent:
                 m1_live.append(
                     make_trace_step(
                         index=len(m1_live),
-                        node_id=dispatched_node_id,
-                        label=dispatched_agent_label,
-                        role=dispatched_step_role,
-                        model=used_model,
-                        status="running",
+                        node_id="boss-router",
+                        label="Orchestrateur",
+                        role="boss",
+                        model=boss_ref_m1,
+                        latency_ms=int(boss_decision.get("routing_ms") or 0) if boss_decision else 0,
+                        status="ok",
                         input_message=prompt,
-                        output_message=f"Traitement par {dispatched_agent_label} ({used_model})...",
-                        handoff_label="En cours...",
+                        output_message=(
+                            f"Dispatch → {dispatched_agent_label} ({used_model}){fallback_note}\n"
+                            f"Chaîne : {dispatched_chain.name if dispatched_chain else 'Direct'}\n"
+                            f"Outils disponibles ({len(tool_names)}) : {', '.join(sorted(tool_names)[:15])}"
+                        ),
+                        handoff_label=f"→ {dispatched_agent_label}",
                     )
                 )
-                update_live_trace(
-                    sync_live_tid,
-                    chain_id=(dispatched_chain.id if dispatched_chain else dispatched_node_id),
-                    chain_name=(f"{dispatched_chain.name} → {dispatched_agent_label}" if dispatched_chain else dispatched_agent_label),
-                    route_type="tool_calling",
-                    steps=m1_live,
+            m1_live.append(
+                make_trace_step(
+                    index=len(m1_live),
+                    node_id=dispatched_node_id,
+                    label=dispatched_agent_label,
+                    role=dispatched_step_role,
+                    model=used_model,
+                    status="running",
+                    input_message=dispatched_prompt,
+                    output_message=f"Traitement par {dispatched_agent_label} ({used_model})...",
+                    handoff_label="En cours...",
                 )
+            )
+            update_live_trace(
+                sync_live_tid,
+                chain_id=(dispatched_chain.id if dispatched_chain else dispatched_node_id),
+                chain_name=(f"{dispatched_chain.name} → {dispatched_agent_label}" if dispatched_chain else dispatched_agent_label),
+                route_type="tool_calling",
+                steps=m1_live,
+            )
 
-            try:
-                async with vram_coordinator.acquire(used_model, boss_ref_m1):
-                    r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
-                    if r.status_code == 400 and "context length" in r.text.lower():
-                        retry_ctx = min(131072, max(eff_num_ctx * 2, 65536))
-                        if retry_ctx > eff_num_ctx:
-                            ollama_req["options"]["num_ctx"] = retry_ctx
-                            r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
-                    if r.status_code == 400 and "does not support tools" in r.text.lower():
-                        if boss_ref_m1 and boss_ref_m1 != used_model and (not avail or boss_ref_m1 in avail):
-                            fallback_note = f" ({dispatched_agent_label}/{used_model} sans outils natifs → relais Orchestrateur {boss_ref_m1})"
-                            used_model = boss_ref_m1
-                            dispatched_node_id = "boss-orchestrator"
-                            dispatched_agent_label = "Orchestrateur"
-                            dispatched_step_role = "boss"
-                            ollama_req["model"] = used_model
-                            r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+        async def _execute_m1_ollama_call(target_db: Session) -> Dict[str, Any]:
+            nonlocal used_model, dispatched_node_id, dispatched_agent_label, dispatched_step_role, fallback_note
+            async with httpx.AsyncClient(timeout=180.0, verify=False, trust_env=False) as client:
+                try:
+                    async with vram_coordinator.acquire(used_model, boss_ref_m1):
+                        r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+                        if r.status_code == 400 and "context length" in r.text.lower():
+                            retry_ctx = min(131072, max(eff_num_ctx * 2, 65536))
+                            if retry_ctx > eff_num_ctx:
+                                ollama_req["options"]["num_ctx"] = retry_ctx
+                                r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
                         if r.status_code == 400 and "does not support tools" in r.text.lower():
-                            ollama_req.pop("tools", None)
-                            r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
-            except Exception as exc:
-                err_msg = f"Erreur Ollama ({type(exc).__name__})."
-                log_audit(db, f"api:{key_obj.label}", "INBOUND_AGENT_CALL", "agent", used_model, key_obj.tenant_id, status_code=503, detail=f"{dispatched_agent_label}: {err_msg}")
-                finish_live_trace(db, sync_live_tid, final_output=err_msg, steps=[make_trace_step(index=0, node_id=dispatched_node_id, label=dispatched_agent_label, role=dispatched_step_role, model=used_model, status="error", input_message=prompt, output_message=err_msg)], chain_id=(dispatched_chain.id if dispatched_chain else dispatched_node_id), chain_name=dispatched_agent_label, route_type="tool_calling", status="failed", total_latency_ms=int((time.perf_counter() - t0) * 1000), total_tokens=0)
-                raise HTTPException(status_code=503, detail=err_msg)
-            if r.status_code != 200:
-                err_msg = f"Ollama HTTP {r.status_code}: {r.text[:240]}"
-                log_audit(db, f"api:{key_obj.label}", "INBOUND_AGENT_CALL", "agent", used_model, key_obj.tenant_id, status_code=502, detail=f"{dispatched_agent_label}: {err_msg}")
-                finish_live_trace(db, sync_live_tid, final_output=err_msg, steps=[make_trace_step(index=0, node_id=dispatched_node_id, label=dispatched_agent_label, role=dispatched_step_role, model=used_model, status="error", input_message=prompt, output_message=err_msg)], chain_id=(dispatched_chain.id if dispatched_chain else dispatched_node_id), chain_name=dispatched_agent_label, route_type="tool_calling", status="failed", total_latency_ms=int((time.perf_counter() - t0) * 1000), total_tokens=0)
-                raise HTTPException(status_code=502, detail=err_msg)
-            data = r.json()
+                            if boss_ref_m1 and boss_ref_m1 != used_model and (not avail or boss_ref_m1 in avail):
+                                fallback_note = f" ({dispatched_agent_label}/{used_model} sans outils natifs → relais Orchestrateur {boss_ref_m1})"
+                                used_model = boss_ref_m1
+                                dispatched_node_id = "boss-orchestrator"
+                                dispatched_agent_label = "Orchestrateur"
+                                dispatched_step_role = "boss"
+                                ollama_req["model"] = used_model
+                                r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+                            if r.status_code == 400 and "does not support tools" in r.text.lower():
+                                ollama_req.pop("tools", None)
+                                r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+                except Exception as exc:
+                    err_msg = f"Erreur Ollama ({type(exc).__name__})."
+                    log_audit(target_db, f"api:{key_obj.label}", "INBOUND_AGENT_CALL", "agent", used_model, key_obj.tenant_id, status_code=503, detail=f"{dispatched_agent_label}: {err_msg}")
+                    finish_live_trace(target_db, sync_live_tid, final_output=err_msg, steps=[make_trace_step(index=0, node_id=dispatched_node_id, label=dispatched_agent_label, role=dispatched_step_role, model=used_model, status="error", input_message=prompt, output_message=err_msg)], chain_id=(dispatched_chain.id if dispatched_chain else dispatched_node_id), chain_name=dispatched_agent_label, route_type="tool_calling", status="failed", total_latency_ms=int((time.perf_counter() - t0) * 1000), total_tokens=0)
+                    raise HTTPException(status_code=503, detail=err_msg)
+                if r.status_code != 200:
+                    err_msg = f"Ollama HTTP {r.status_code}: {r.text[:240]}"
+                    log_audit(target_db, f"api:{key_obj.label}", "INBOUND_AGENT_CALL", "agent", used_model, key_obj.tenant_id, status_code=502, detail=f"{dispatched_agent_label}: {err_msg}")
+                    finish_live_trace(target_db, sync_live_tid, final_output=err_msg, steps=[make_trace_step(index=0, node_id=dispatched_node_id, label=dispatched_agent_label, role=dispatched_step_role, model=used_model, status="error", input_message=prompt, output_message=err_msg)], chain_id=(dispatched_chain.id if dispatched_chain else dispatched_node_id), chain_name=dispatched_agent_label, route_type="tool_calling", status="failed", total_latency_ms=int((time.perf_counter() - t0) * 1000), total_tokens=0)
+                    raise HTTPException(status_code=502, detail=err_msg)
+                data = r.json()
 
-            msg_obj = data.get("message") or {}
-            tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
-            reply_txt = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+                msg_obj = data.get("message") or {}
+                tcs = extract_openai_tool_calls(msg_obj, tool_names)
+                r_txt = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
 
-            # Garde-fou anti-fuite : si le modèle a sorti un JSON brut d'outil inexistant (perturbé par un <system_reminder>),
-            # relance proprement une fois sans les rappels système perturbateurs.
-            if not tool_calls and is_phantom_tool_json_leak(reply_txt, tool_names):
-                clean_retry_msgs = normalize_ollama_messages_for_tools(
-                    raw_messages,
-                    allowed_tool_names=tool_names,
-                    strip_all_reminders=True,
-                )
-                retry_req = dict(ollama_req)
-                retry_req["messages"] = clean_retry_msgs
-                async with vram_coordinator.acquire(used_model, boss_ref_m1):
-                    r2 = await client.post("http://127.0.0.1:11434/api/chat", json=retry_req)
-                if r2.status_code == 200:
-                    data = r2.json()
-                    msg_obj = data.get("message") or {}
-                    tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
-                    reply_txt = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+                if not tcs and is_phantom_tool_json_leak(r_txt, tool_names):
+                    clean_retry_msgs = normalize_ollama_messages_for_tools(
+                        raw_messages,
+                        allowed_tool_names=tool_names,
+                        strip_all_reminders=True,
+                    )
+                    retry_req = dict(ollama_req)
+                    retry_req["messages"] = clean_retry_msgs
+                    async with vram_coordinator.acquire(used_model, boss_ref_m1):
+                        r2 = await client.post("http://127.0.0.1:11434/api/chat", json=retry_req)
+                    if r2.status_code == 200:
+                        data = r2.json()
+                        msg_obj = data.get("message") or {}
+                        tcs = extract_openai_tool_calls(msg_obj, tool_names)
+                        r_txt = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
 
-        tok_in = int(data.get("prompt_eval_count") or 0)
-        tok_out = int(data.get("eval_count") or max(1, len(reply_txt) // 4))
-        eval_ns = int(data.get("eval_duration") or 0)
-        real_tps = round(tok_out / (eval_ns / 1e9), 1) if eval_ns > 0 and tok_out > 0 else 0.0
-        latency_ms = int((time.perf_counter() - t0) * 1000)
+            t_in = int(data.get("prompt_eval_count") or 0)
+            t_out = int(data.get("eval_count") or max(1, len(r_txt) // 4))
+            ev_ns = int(data.get("eval_duration") or 0)
+            r_tps = round(t_out / (ev_ns / 1e9), 1) if ev_ns > 0 and t_out > 0 else 0.0
+            lat_ms = int((time.perf_counter() - t0) * 1000)
 
-        out_msg: Dict[str, Any] = {"role": "assistant", "content": None if tool_calls else reply_txt}
-        if tool_calls:
-            out_msg["tool_calls"] = tool_calls
-
-        _record_inbound_telemetry(
-            db,
-            tenant_id=key_obj.tenant_id,
-            node_id=dispatched_node_id,
-            event_type="agent_dispatch",
-            latency_ms=latency_ms,
-            tokens_in=tok_in,
-            tokens_out=tok_out,
-            tokens_per_sec=real_tps,
-            chain_id=dispatched_chain.id if dispatched_chain else None,
-            status_code=200,
-        )
-        if dispatched_chain:
-            try:
-                dispatched_chain.total_executions = int(dispatched_chain.total_executions or 0) + 1
-                dispatched_chain.total_tokens = int(dispatched_chain.total_tokens or 0) + tok_in + tok_out
-                prev_n = max(1, dispatched_chain.total_executions - 1)
-                dispatched_chain.avg_latency_ms = int(
-                    ((int(dispatched_chain.avg_latency_ms or latency_ms) * prev_n) + latency_ms) / dispatched_chain.total_executions
-                )
-                if real_tps > 0:
-                    dispatched_chain.avg_tokens_per_sec = round(real_tps, 1)
-                db.commit()
-            except Exception:
-                db.rollback()
-
-        log_audit(
-            db,
-            f"api:{key_obj.label}",
-            "INBOUND_AGENT_CALL",
-            "agent",
-            dispatched_node_id,
-            key_obj.tenant_id,
-            status_code=200,
-            latency_ms=latency_ms,
-            detail=f"agent={dispatched_agent_label}, model={used_model}, tools_called={len(tool_calls)}, tps={real_tps}",
-        )
-
-        # Construit une trace strictement fidèle aux vrais agents créés dans l'interface :
-        # Résultats d'outils entrants -> Orchestrateur (si dispatch vers un agent UI) -> Agent UI réel -> Outil(s) appelés
-        tool_steps: List[Dict[str, Any]] = []
-        for inc in incoming_tool_steps:
-            inc["index"] = len(tool_steps)
-            tool_steps.append(inc)
-
-        boss_ms = int(boss_decision.get("routing_ms") or 0) if boss_decision else 0
-        is_delegated_final = dispatched_node_id != "boss-orchestrator"
-        if is_delegated_final:
-            spell_line = (
-                f"\nPrompt corrigé transmis : {dispatched_prompt}"
-                if dispatched_prompt != prompt
-                else ""
-            )
-            tool_steps.append(
-                make_trace_step(
-                    index=len(tool_steps),
-                    node_id="boss-router",
-                    label="Orchestrateur",
-                    role="boss",
-                    model=boss_ref_m1,
-                    latency_ms=boss_ms,
-                    input_message=prompt,
-                    output_message=(
-                        f"Dispatch → {dispatched_agent_label} ({used_model}){fallback_note}{spell_line}\n"
-                        f"Chaîne : {dispatched_chain.name if dispatched_chain else 'Direct'}\n"
-                        f"Outils disponibles ({len(tool_names)}) : {', '.join(sorted(tool_names))}"
-                    ),
-                    handoff_label=f"→ {dispatched_agent_label}",
-                )
-            )
-
-        called_names = [str((tc.get("function") or {}).get("name") or "outil") for tc in tool_calls]
-        agent_out_summary = (
-            "Outil(s) invoqué(s) : " + ", ".join(f"{n}()" for n in called_names)
-            if tool_calls
-            else reply_txt
-        )
-        tool_steps.append(
-            make_trace_step(
-                index=len(tool_steps),
+            _record_inbound_telemetry(
+                target_db,
+                tenant_id=key_obj.tenant_id,
                 node_id=dispatched_node_id,
-                label=dispatched_agent_label,
-                role=dispatched_step_role,
-                model=used_model,
-                latency_ms=max(0, latency_ms - (boss_ms if is_delegated_final else 0)),
-                tokens_in=tok_in,
-                tokens_out=tok_out,
-                tokens_per_sec=real_tps,
-                input_message=dispatched_prompt,
-                output_message=agent_out_summary,
-                handoff_label=(f"→ {called_names[0]}()" if len(called_names) == 1 else f"→ {len(called_names)} outils") if tool_calls else "Réponse finale",
+                event_type="agent_dispatch",
+                latency_ms=lat_ms,
+                tokens_in=t_in,
+                tokens_out=t_out,
+                tokens_per_sec=r_tps,
+                chain_id=dispatched_chain.id if dispatched_chain else None,
+                status_code=200,
             )
-        )
+            if dispatched_chain:
+                try:
+                    ch_row = target_db.query(AgentChain).filter(AgentChain.id == dispatched_chain.id).first()
+                    if ch_row:
+                        ch_row.total_executions = int(ch_row.total_executions or 0) + 1
+                        ch_row.total_tokens = int(ch_row.total_tokens or 0) + t_in + t_out
+                        prev_n = max(1, ch_row.total_executions - 1)
+                        ch_row.avg_latency_ms = int(
+                            ((int(ch_row.avg_latency_ms or lat_ms) * prev_n) + lat_ms) / ch_row.total_executions
+                        )
+                        if r_tps > 0:
+                            ch_row.avg_tokens_per_sec = round(r_tps, 1)
+                        target_db.commit()
+                except Exception:
+                    target_db.rollback()
 
-        # Ajoute un nœud explicite par outil appelé pour que l'interface affiche clairement chaque outil et ses arguments
-        formatted_tool_lines: List[str] = []
-        for tc in tool_calls:
-            fn = tc.get("function") or {}
-            fn_name = str(fn.get("name") or "outil")
-            fn_args = fn.get("arguments") or "{}"
-            try:
-                pretty_args = json.dumps(json.loads(fn_args), ensure_ascii=False, indent=2) if isinstance(fn_args, str) else json.dumps(fn_args, ensure_ascii=False, indent=2)
-            except Exception:
-                pretty_args = str(fn_args)
-            formatted_tool_lines.append(f"🔧 {fn_name}({pretty_args})")
-            tool_steps.append(
+            log_audit(
+                target_db,
+                f"api:{key_obj.label}",
+                "INBOUND_AGENT_CALL",
+                "agent",
+                dispatched_node_id,
+                key_obj.tenant_id,
+                status_code=200,
+                latency_ms=lat_ms,
+                detail=f"agent={dispatched_agent_label}, model={used_model}, tools_called={len(tcs)}, tps={r_tps}",
+            )
+
+            t_steps: List[Dict[str, Any]] = []
+            for inc in incoming_tool_steps:
+                inc["index"] = len(t_steps)
+                t_steps.append(inc)
+
+            boss_ms = int(boss_decision.get("routing_ms") or 0) if boss_decision else 0
+            is_del_final = dispatched_node_id != "boss-orchestrator"
+            if is_del_final:
+                spell_line = (
+                    f"\nPrompt corrigé transmis : {dispatched_prompt}"
+                    if dispatched_prompt != prompt
+                    else ""
+                )
+                t_steps.append(
+                    make_trace_step(
+                        index=len(t_steps),
+                        node_id="boss-router",
+                        label="Orchestrateur",
+                        role="boss",
+                        model=boss_ref_m1,
+                        latency_ms=boss_ms,
+                        input_message=prompt,
+                        output_message=(
+                            f"Dispatch → {dispatched_agent_label} ({used_model}){fallback_note}{spell_line}\n"
+                            f"Chaîne : {dispatched_chain.name if dispatched_chain else 'Direct'}\n"
+                            f"Outils disponibles ({len(tool_names)}) : {', '.join(sorted(tool_names))}"
+                        ),
+                        handoff_label=f"→ {dispatched_agent_label}",
+                    )
+                )
+
+            c_names = [str((tc.get("function") or {}).get("name") or "outil") for tc in tcs]
+            ag_out = (
+                "Outil(s) invoqué(s) : " + ", ".join(f"{n}()" for n in c_names)
+                if tcs
+                else r_txt
+            )
+            t_steps.append(
                 make_trace_step(
-                    index=len(tool_steps),
-                    node_id=f"tool-call-{fn_name}",
-                    label=f"Outil : {fn_name}",
-                    role="tool",
-                    model="Outil IDE / OpenAI",
-                    latency_ms=0,
-                    status="ok",
-                    input_message=pretty_args,
-                    output_message=f"Appel outil demandé ({tc.get('id')})\nArguments :\n{pretty_args}",
-                    handoff_label=f"{fn_name}()",
+                    index=len(t_steps),
+                    node_id=dispatched_node_id,
+                    label=dispatched_agent_label,
+                    role=dispatched_step_role,
+                    model=used_model,
+                    latency_ms=max(0, lat_ms - (boss_ms if is_del_final else 0)),
+                    tokens_in=t_in,
+                    tokens_out=t_out,
+                    tokens_per_sec=r_tps,
+                    input_message=dispatched_prompt,
+                    output_message=ag_out,
+                    handoff_label=(f"→ {c_names[0]}()" if len(c_names) == 1 else f"→ {len(c_names)} outils") if tcs else "Réponse finale",
                 )
             )
 
-        tool_out_txt = "\n\n".join(formatted_tool_lines) if formatted_tool_lines else reply_txt
-        trace_chain_title = (
-            f"{dispatched_chain.name} → {dispatched_agent_label}"
-            if dispatched_chain
-            else dispatched_agent_label
-        )
-        finish_live_trace(
-            db,
-            sync_live_tid,
-            final_output=tool_out_txt,
-            steps=tool_steps,
-            chain_id=(dispatched_chain.id if dispatched_chain else dispatched_node_id),
-            chain_name=trace_chain_title,
-            route_type="boss_to_agent" if is_delegated_final else "boss_direct",
-            status="completed",
-            total_latency_ms=latency_ms,
-            total_tokens=tok_in + tok_out,
-        )
+            fmt_lines: List[str] = []
+            for tc in tcs:
+                fn = tc.get("function") or {}
+                fn_name = str(fn.get("name") or "outil")
+                fn_args = fn.get("arguments") or "{}"
+                try:
+                    pretty_args = json.dumps(json.loads(fn_args), ensure_ascii=False, indent=2) if isinstance(fn_args, str) else json.dumps(fn_args, ensure_ascii=False, indent=2)
+                except Exception:
+                    pretty_args = str(fn_args)
+                fmt_lines.append(f"🔧 {fn_name}({pretty_args})")
+                t_steps.append(
+                    make_trace_step(
+                        index=len(t_steps),
+                        node_id=f"tool-call-{fn_name}",
+                        label=f"Outil : {fn_name}",
+                        role="tool",
+                        model="Outil IDE / OpenAI",
+                        latency_ms=0,
+                        status="ok",
+                        input_message=pretty_args,
+                        output_message=f"Appel outil demandé ({tc.get('id')})\nArguments :\n{pretty_args}",
+                        handoff_label=f"{fn_name}()",
+                    )
+                )
 
-        if payload.stream:
-            # Streaming SSE OpenAI-compatible (VS Code Cline / Roo Code / Continue / Copilot BYOK)
-            cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
-            created = int(time.time())
-            usage_obj = {
-                "prompt_tokens": tok_in,
-                "completion_tokens": tok_out,
-                "total_tokens": tok_in + tok_out,
+            t_out_txt = "\n\n".join(fmt_lines) if fmt_lines else r_txt
+            tr_title = (
+                f"{dispatched_chain.name} → {dispatched_agent_label}"
+                if dispatched_chain
+                else dispatched_agent_label
+            )
+            finish_live_trace(
+                target_db,
+                sync_live_tid,
+                final_output=t_out_txt,
+                steps=t_steps,
+                chain_id=(dispatched_chain.id if dispatched_chain else dispatched_node_id),
+                chain_name=tr_title,
+                route_type="boss_to_agent" if is_del_final else "boss_direct",
+                status="completed",
+                total_latency_ms=lat_ms,
+                total_tokens=t_in + t_out,
+            )
+            return {
+                "tool_calls": tcs,
+                "reply_txt": r_txt,
+                "tok_in": t_in,
+                "tok_out": t_out,
+                "latency_ms": lat_ms,
+                "used_model": used_model,
             }
 
+        if payload.stream:
+            # Streaming SSE non-bloquant avec keepalive (anti-timeout Cloudflare 100 s + format OpenAI incrémental strict)
+            cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+            created = int(time.time())
+
             async def _tool_sse():
-                if tool_calls:
-                    delta_tcs = [
+                async def _runner():
+                    with SessionLocal() as sdb:
+                        return await _execute_m1_ollama_call(sdb)
+
+                task = asyncio.create_task(_runner())
+                try:
+                    while not task.done():
+                        done_s, _ = await asyncio.wait({task}, timeout=4.5)
+                        if not done_s:
+                            yield ": keepalive\n\n"
+                    res_m1 = task.result()
+                except HTTPException as he:
+                    err_chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": used_model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": f"Erreur Nexus : {he.detail}"}, "finish_reason": "stop"}],
+                    }
+                    yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+                except BaseException:
+                    task.cancel()
+                    raise
+
+                tcs = res_m1["tool_calls"]
+                r_txt = res_m1["reply_txt"]
+                mdl_out = res_m1["used_model"]
+                usage_obj = {
+                    "prompt_tokens": res_m1["tok_in"],
+                    "completion_tokens": res_m1["tok_out"],
+                    "total_tokens": res_m1["tok_in"] + res_m1["tok_out"],
+                }
+
+                if tcs:
+                    # Format SSE OpenAI incrémental strict : chunk 1 (id + name), chunk 2 (arguments)
+                    init_tcs = [
                         {
                             "index": i,
                             "id": tc["id"],
                             "type": "function",
-                            "function": tc["function"],
+                            "function": {"name": tc["function"]["name"], "arguments": ""},
                         }
-                        for i, tc in enumerate(tool_calls)
+                        for i, tc in enumerate(tcs)
                     ]
-                    chunk = {
+                    c1 = {
                         "id": cid,
                         "object": "chat.completion.chunk",
                         "created": created,
-                        "model": used_model,
-                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": None, "tool_calls": delta_tcs}, "finish_reason": None}],
+                        "model": mdl_out,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": None, "tool_calls": init_tcs}, "finish_reason": None}],
                     }
-                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps(c1, ensure_ascii=False)}\n\n"
+
+                    arg_tcs = [
+                        {
+                            "index": i,
+                            "function": {"arguments": tc["function"]["arguments"]},
+                        }
+                        for i, tc in enumerate(tcs)
+                    ]
+                    c2 = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": mdl_out,
+                        "choices": [{"index": 0, "delta": {"tool_calls": arg_tcs}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(c2, ensure_ascii=False)}\n\n"
+
                     fin = {
                         "id": cid,
                         "object": "chat.completion.chunk",
                         "created": created,
-                        "model": used_model,
+                        "model": mdl_out,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
                         "usage": usage_obj,
                     }
                     yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
                 else:
-                    chunk = {
-                        "id": cid,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": used_model,
-                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply_txt}, "finish_reason": None}],
-                    }
-                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    first_c = True
+                    chunk_sz = 64
+                    if not r_txt:
+                        c0 = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": mdl_out,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(c0, ensure_ascii=False)}\n\n"
+                    else:
+                        for pos in range(0, len(r_txt), chunk_sz):
+                            delta_obj: Dict[str, Any] = {"content": r_txt[pos:pos + chunk_sz]}
+                            if first_c:
+                                delta_obj["role"] = "assistant"
+                                first_c = False
+                            cc = {
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": mdl_out,
+                                "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                            }
+                            yield f"data: {json.dumps(cc, ensure_ascii=False)}\n\n"
                     fin = {
                         "id": cid,
                         "object": "chat.completion.chunk",
                         "created": created,
-                        "model": used_model,
+                        "model": mdl_out,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                         "usage": usage_obj,
                     }
@@ -2521,6 +2631,16 @@ async def openai_chat_completions(
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
+
+        res_sync = await _execute_m1_ollama_call(db)
+        tool_calls = res_sync["tool_calls"]
+        reply_txt = res_sync["reply_txt"]
+        tok_in = res_sync["tok_in"]
+        tok_out = res_sync["tok_out"]
+        used_model = res_sync["used_model"]
+        out_msg: Dict[str, Any] = {"role": "assistant", "content": None if tool_calls else reply_txt}
+        if tool_calls:
+            out_msg["tool_calls"] = tool_calls
         resp_tool_obj: Dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
             "object": "chat.completion",

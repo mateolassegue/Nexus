@@ -1432,6 +1432,28 @@ def test_orchestrator_spelling_protection_for_code_paths_and_urls():
     # Garde-fou : rejette si un marqueur a disparu ou si le modèle répond à la question
     assert _is_valid_spelling_correction(masked, "Bonjour voici la réponse", len(slots)) is False
 
+    # Préservation des balises de contexte IDE / fichiers attachés lors du remplacement de la prose
+    from app.services.skill_guardrails import replace_user_prose_preserving_wrappers
+    from app.services.boss_router import model_fits_vram_with_context
+
+    wrapped = (
+        "<ide_opened_file>app.py</ide_opened_file>\n"
+        "<ide_selection>def broken(): pass</ide_selection>\n\n"
+        "corige cette foncion\n\n"
+        "<system_reminder>Call rename_chat</system_reminder>"
+    )
+    replaced = replace_user_prose_preserving_wrappers(wrapped, "Corrige cette fonction")
+    assert "<ide_opened_file>app.py</ide_opened_file>" in replaced
+    assert "<ide_selection>def broken(): pass</ide_selection>" in replaced
+    assert "Corrige cette fonction" in replaced
+    assert "rename_chat" not in replaced
+
+    # Garde-fou VRAM+contexte : 32B @ 32K ne tient pas sur L4 22.5 Go, mais 9B @ 32K tient largement à 100 % GPU
+    assert model_fits_vram_with_context("qwen2.5-coder:32b", 32768, vram_total_gb=22.5) is False
+    assert model_fits_vram_with_context("qwen3.5:9b-q4_K_M", 32768, vram_total_gb=22.5) is True
+    assert model_fits_vram_with_context("qwen2.5-coder:32b", 32768, vram_total_gb=48.0) is True
+
+
 
 
 

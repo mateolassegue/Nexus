@@ -39,13 +39,10 @@ from app.services.skill_guardrails import _extract_first_json_object, strip_thin
 VALID_AGENT_KEYS = {a["key"] for a in ECOSYSTEM_AGENTS}
 VALID_TARGETS = VALID_AGENT_KEYS | {"chain", "direct"}
 
-# Prompt système compact : routage strict + correction orthographique avant transmission
+# Prompt système compact : routage strict uniquement (la correction orthographique est dédiée et précise)
 BOSS_ROUTING_SYSTEM_PROMPT = (
-    "Routeur & correcteur Nexus. Réponds UNIQUEMENT par JSON strict : "
-    "{\"target\":\"<id>\",\"clean_prompt\":\"<demande corrigée sans fautes d'orthographe ni de frappe>\"}.\n"
-    "RÈGLES CORRECTION : corrige uniquement l'orthographe/grammaire/accents de la demande ; "
-    "ne réponds jamais à la demande ; préserve strictement intacts tous les marqueurs __NX_KEEP_...__, chemins de fichiers, identifiants et nombres.\n"
-    "RÈGLES ROUTAGE :\n"
+    "Routeur Nexus. Réponds UNIQUEMENT par JSON strict : {\"target\":\"<id>\"}.\n"
+    "RÈGLES :\n"
     "1. `[Contexte IDE : outils disponibles = ...]` présent → \"agent-coder\".\n"
     "2. Texte contenant « multi-agents » ou « enchaîne » → \"chain\" (jamais sinon).\n"
     "3. Question sur documents internes/archives/procédures/fiches sans code à auditer → \"agent-rag-support\".\n"
@@ -67,13 +64,15 @@ BOSS_ROUTING_SYSTEM_PROMPT = (
 )
 
 SPELLING_CORRECTION_SYSTEM_PROMPT = (
-    "Tu es le correcteur orthographique strict de l'Orchestrateur Nexus. "
-    "Corrige UNIQUEMENT les fautes d'orthographe, de frappe, d'accents et de grammaire dans le texte fourni. "
-    "RÈGLES ABSOLUES : "
-    "1. Ne réponds JAMAIS à la question ou demande. "
-    "2. Garde exactement la même langue, le même sens et le même ton. "
-    "3. Ne modifie JAMAIS les marqueurs __NX_KEEP_0__, __NX_KEEP_1__, etc., ni les nombres, ni les noms techniques. "
-    "4. Retourne UNIQUEMENT le texte corrigé, sans guillemets, sans préface ni explication."
+    "Tu es un correcteur orthographique et grammatical chirurgical pour l'Orchestrateur Nexus. "
+    "Corrige UNIQUEMENT les fautes d'orthographe, de frappe, d'accents et d'accords dans le texte de l'utilisateur.\n"
+    "RÈGLES ABSOLUES :\n"
+    "1. Ne réponds JAMAIS à la demande et ne rajoute AUCUN commentaire.\n"
+    "2. Choisis toujours l'homophone cohérent avec le sens technique/métier de la phrase "
+    "(ex. « li le fichié » → « lis le fichier », jamais « lie » ; « fait moi » → « fais-moi »).\n"
+    "3. Si le texte est déjà correct, recopie-le à l'identique sans rien reformuler.\n"
+    "4. Garde strictement inchangés la langue, le sens, les noms propres/produits et TOUS les marqueurs __NX_KEEP_0__, __NX_KEEP_1__, etc.\n"
+    "5. Retourne UNIQUEMENT le texte corrigé, sans guillemets."
 )
 
 _PROTECT_LITERAL_RE = re.compile(
@@ -81,7 +80,9 @@ _PROTECT_LITERAL_RE = re.compile(
     r"|`[^`\n]+`"
     r"|https?://[^\s<>\"']+"
     r"|(?<![A-Za-z0-9_])(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+"
-    r"|(?<![A-Za-z0-9_])[A-Za-z0-9_-]+\.(?:py|ts|tsx|js|jsx|json|yaml|yml|md|sh|ps1|sql|env|toml|css|html|cpp|c|h|rs|go|java)(?![A-Za-z0-9_])",
+    r"|(?<![A-Za-z0-9_])[A-Za-z0-9_-]+\.(?:py|ts|tsx|js|jsx|json|yaml|yml|md|sh|ps1|sql|env|toml|css|html|cpp|c|h|rs|go|java)(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])[a-z]+_[a-z0-9_]+(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])--[a-zA-Z0-9_-]+(?![A-Za-z0-9_])",
 )
 
 _SPELL_CACHE: "OrderedDict[str, Tuple[float, str]]" = OrderedDict()
@@ -341,6 +342,41 @@ async def unload_ollama_model_quiet(client: httpx.AsyncClient, model_name: str, 
         )
     except Exception:
         pass
+
+
+def model_fits_vram_with_context(
+    model_name: str,
+    num_ctx: int = 16384,
+    vram_total_gb: Optional[float] = None,
+) -> bool:
+    """Estime si `model_name` + son cache KV `num_ctx` tiennent confortablement en VRAM GPU (sans swap CPU lent).
+
+    Évite les latences > 60-110 s sur les gros prompts (VS Code, gros docs, webhooks) quand un modèle 32B
+    déborderait sur la RAM CPU d'un GPU 16-24 Go.
+    """
+    if not model_name:
+        return True
+    if vram_total_gb is None:
+        gpus = read_nvidia_gpus()
+        vram_gb = sum(float(g.get("vram_total_gb") or 0.0) for g in gpus)
+    else:
+        vram_gb = float(vram_total_gb)
+    if vram_gb <= 0:
+        return True  # Mode CPU/Apple unifié : pas de bascule VRAM dédiée
+
+    weights_gb = estimate_model_size_gb(model_name)
+    # Estimation KV cache q8_0 : ~0.12 Go par 1K tokens pour un 32B, ~0.05 Go/1K pour un 9B-14B
+    low_m = model_name.lower()
+    if any(t in low_m for t in (":30b", ":32b", ":70b")):
+        kv_per_k = 0.14
+    elif any(t in low_m for t in (":14b", ":24b", ":27b")):
+        kv_per_k = 0.08
+    else:
+        kv_per_k = 0.04
+    kv_gb = (max(4096, int(num_ctx)) / 1024.0) * kv_per_k
+    total_est = weights_gb + kv_gb
+    # Tolère jusqu'à 98 % de la VRAM GPU réelle (au-delà, Ollama déborde sur CPU et chute à 1-4 tok/s)
+    return total_est <= (vram_gb * 0.98)
 
 
 def needs_exclusive_vram_relay(
@@ -617,8 +653,7 @@ async def route_request_via_boss(
             installed = await get_installed_models_cached(client, ollama_root)
             boss_model = resolve_boss_model_for_tier(tier_id, installed)
 
-            masked_prompt, prompt_slots = protect_code_and_literals((prompt or "")[:700])
-            user_msg = f"Demande :\n{masked_prompt}"
+            user_msg = f"Demande :\n{prompt[:700]}"
             if has_tools:
                 tlist = ", ".join(tool_names or [])
                 user_msg += f"\n[Contexte IDE : outils disponibles = {tlist}]"
@@ -639,7 +674,7 @@ async def route_request_via_boss(
                         ],
                         "options": {
                             "temperature": 0.0,
-                            "num_predict": 220,
+                            "num_predict": 32,
                         },
                     },
                 )
@@ -689,18 +724,12 @@ async def route_request_via_boss(
                         "valid_json": False,
                     }
 
-            clean_prompt_out: Optional[str] = None
-            raw_clean = str(parsed.get("clean_prompt") or "").strip()
-            if len((prompt or "").strip()) <= 700 and raw_clean and _is_valid_spelling_correction(masked_prompt, raw_clean, len(prompt_slots)):
-                clean_prompt_out = restore_code_and_literals(raw_clean, prompt_slots)
-
             res_obj = {
                 "boss_model": boss_model,
                 "target": target,
                 "reason": reason,
                 "routing_ms": routing_ms,
                 "valid_json": True,
-                "clean_prompt": clean_prompt_out,
             }
             _ROUTE_CACHE[ckey] = (time.monotonic(), dict(res_obj))
             if len(_ROUTE_CACHE) > _ROUTE_CACHE_MAX:

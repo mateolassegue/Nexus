@@ -615,7 +615,8 @@ def ensure_ollama_running(max_models: int, num_parallel: int = 2, auto_install: 
     env.setdefault("OLLAMA_CONTEXT_LENGTH", "32768")
     env.setdefault("OLLAMA_KEEP_ALIVE", "10m")
     env.setdefault("OLLAMA_MAX_LOADED_MODELS", str(max_models))
-    env.setdefault("OLLAMA_NUM_PARALLEL", str(min(2, max(1, int(num_parallel)))))
+    # 1 slot parallèle sur GPU <= 24 Go évite de doubler le cache KV (garde 100 % GPU même sur 32B/32K)
+    env.setdefault("OLLAMA_NUM_PARALLEL", "1" if max_models <= 2 else str(min(2, max(1, int(num_parallel)))))
     env.setdefault("OLLAMA_MAX_QUEUE", "64")
     print(f"[Nexus] Démarrage d'Ollama local (MAX_LOADED={max_models}, PARALLEL={num_parallel}, KV=q8_0)...")
     log_path = Path(os.environ.get("TEMP", "/tmp")) / "nexus-ollama.log"

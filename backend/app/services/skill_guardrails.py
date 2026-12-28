@@ -222,6 +222,34 @@ def strip_ide_wrapper_tags(text: str) -> str:
     return cleaned if cleaned else text.strip()
 
 
+def replace_user_prose_preserving_wrappers(raw_content: str, corrected_prose: str) -> str:
+    """Remplace uniquement la prose utilisateur par `corrected_prose` tout en préservant les blocs techniques.
+
+    Garantit qu'en VS Code (fichiers ouverts, sélection, contexte workspace), Open WebUI ou n8n,
+    aucune pièce jointe ni balise de contexte n'est jamais effacée lors de la correction orthographique.
+    """
+    raw = raw_content or ""
+    clean = (corrected_prose or "").strip()
+    if not clean:
+        return raw
+    if not raw.strip():
+        return clean
+
+    # Collecte les blocs contextuels utiles (fichiers attachés, sélection, datetime, contexte, etc.)
+    preserved_blocks: List[str] = []
+    for m in _IDE_WRAPPER_TAG_RE.finditer(raw):
+        tag_low = (m.group("tag") or "").lower()
+        if tag_low in ("system_reminder", "system-reminder", "reminders"):
+            continue
+        preserved_blocks.append(m.group(0))
+
+    if not preserved_blocks:
+        return clean
+
+    # Réassemble proprement : blocs de contexte préservés + prose corrigée
+    return "\n\n".join([*preserved_blocks, clean])
+
+
 def sanitize_user_message_for_model(
     text: str,
     allowed_tool_names: Optional[set[str]] = None,
