@@ -2408,6 +2408,27 @@ async def openai_chat_completions(
                         tcs = extract_openai_tool_calls(msg_obj, tool_names)
                         r_txt = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
 
+                # Reprise automatique si un modèle local émet un EOS vide (0 caractères, 0 outil) après un retour d'outil
+                # (cas fréquent sur qwen2.5-coder après write_file/edit, qui couperait la boucle agentique IDE).
+                if not tcs and not r_txt:
+                    nudge = (
+                        "Continue l'étape suivante demandée par l'utilisateur (exécute les tests ou modifie le fichier suivant si nécessaire, sinon résume clairement le résultat final dans la langue de l'utilisateur)."
+                        if has_tool_results
+                        else "Réponds clairement à la demande de l'utilisateur."
+                    )
+                    retry_empty = dict(ollama_req)
+                    retry_empty["messages"] = list(ollama_msgs) + [{"role": "user", "content": nudge}]
+                    retry_opts = dict(ollama_req.get("options") or {})
+                    retry_opts["temperature"] = max(0.25, float(retry_opts.get("temperature") or 0.1))
+                    retry_empty["options"] = retry_opts
+                    async with vram_coordinator.acquire(used_model, boss_ref_m1):
+                        r_emp = await client.post("http://127.0.0.1:11434/api/chat", json=retry_empty)
+                    if r_emp.status_code == 200:
+                        data = r_emp.json()
+                        msg_obj = data.get("message") or {}
+                        tcs = extract_openai_tool_calls(msg_obj, tool_names)
+                        r_txt = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+
             t_in = int(data.get("prompt_eval_count") or 0)
             t_out = int(data.get("eval_count") or max(1, len(r_txt) // 4))
             ev_ns = int(data.get("eval_duration") or 0)
