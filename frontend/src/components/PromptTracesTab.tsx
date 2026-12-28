@@ -287,6 +287,28 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                   >
                     {tr.prompt_text || '(Prompt vide)'}
                   </p>
+                  {(() => {
+                    const toolSteps = steps.filter((s) => s.role === 'tool' && (s.label.startsWith('Outil :') || s.label.startsWith('Résultat :')));
+                    if (toolSteps.length === 0) return null;
+                    return (
+                      <div className="flex shrink-0 flex-wrap items-center gap-1">
+                        {toolSteps.slice(0, 3).map((ts, ti) => (
+                          <span
+                            key={`tp-${tr.id}-${ti}`}
+                            className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300"
+                          >
+                            <Wrench className="h-2.5 w-2.5" />
+                            {ts.label.replace(/^Outil\s*:\s*/, '').replace(/^Résultat\s*:\s*/, '↩ ')}
+                          </span>
+                        ))}
+                        {toolSteps.length > 3 && (
+                          <span className="font-mono text-[9.5px] text-amber-300">
+                            +{toolSteps.length - 3}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2.5 font-mono text-[10px] tabular-nums text-on-surface-variant">
@@ -484,7 +506,9 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                             className="mt-0.5 truncate rounded bg-surface-container px-1 py-0.5 font-mono text-[9.5px] text-on-surface-variant"
                             title={st.model || '—'}
                           >
-                            {st.model || 'modèle interne'}
+                            {st.role === 'tool' && st.label.startsWith('Outil :')
+                              ? st.input_message.replace(/\s+/g, ' ').slice(0, 28) || 'outil'
+                              : st.model || 'modèle interne'}
                           </div>
 
                           <div className="mt-1.5 flex items-center justify-between font-mono text-[9.5px] tabular-nums">

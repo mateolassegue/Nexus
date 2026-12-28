@@ -191,32 +191,205 @@ def apply_skill_guardrails(
     return reply_text
 
 
-def normalize_ollama_messages_for_tools(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Convertit des messages OpenAI (y compris `developer`, `tool_calls` et `role: tool`) pour Ollama `/api/chat`."""
-    out: List[Dict[str, Any]] = []
+_IDE_WRAPPER_TAG_RE = re.compile(
+    r"<(?P<tag>current_datetime|system_reminder|system-reminder|environment_details|reminders|metadata|user_info|ide_opened_file|ide_selection|workspace_info|attached_files|context)\b[^>]*>.*?</(?P=tag)>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_SYSTEM_REMINDER_RE = re.compile(
+    r"<(?P<tag>system_reminder|system-reminder|reminders)\b[^>]*>(?P<body>.*?)</(?P=tag)>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_UNCLOSED_IDE_TAG_RE = re.compile(
+    r"<(?:system_reminder|system-reminder|environment_details|reminders)\b[^>]*>.*$",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_TOOL_CALL_TAG_RE = re.compile(
+    r"<(?:tool_call|function_call)\b[^>]*>\s*(.*?)\s*</(?:tool_call|function_call)>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+
+
+def strip_ide_wrapper_tags(text: str) -> str:
+    """Extrait le vrai message utilisateur en retirant les balises techniques injectées par les IDE/clients.
+
+    Conserve le texte original en repli si le message ne contenait que des balises.
+    """
+    if not text:
+        return ""
+    cleaned = _IDE_WRAPPER_TAG_RE.sub("", text)
+    cleaned = _UNCLOSED_IDE_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned if cleaned else text.strip()
+
+
+def sanitize_user_message_for_model(
+    text: str,
+    allowed_tool_names: Optional[set[str]] = None,
+    strip_all_reminders: bool = False,
+) -> str:
+    """Nettoie les blocs `<system_reminder>` susceptibles de perturber les modèles locaux.
+
+    - Si `strip_all_reminders=True` (ex. modèles spécialistes non-outils ou retry propre), retire tous
+      les `<system_reminder>` / `<reminders>`.
+    - Sinon, supprime tout `<system_reminder>` qui cite un outil absent de `allowed_tool_names`
+      (ex. `rename_chat` non fourni dans `tools`), afin d'éviter qu'un modèle n'hallucine un JSON brut.
+    """
+    if not text:
+        return ""
+
+    def _filter_reminder(match: re.Match[str]) -> str:
+        if strip_all_reminders:
+            return ""
+        body = match.group("body") or ""
+        low_body = body.lower()
+        # Détecte les rappels demandant d'appeler un outil précis (`rename_chat`, `update_title`, etc.)
+        if allowed_tool_names is not None:
+            mentioned = re.findall(r"`([a-zA-Z_][a-zA-Z0-9_-]{2,64})`", body)
+            tool_like = [
+                m for m in mentioned
+                if ("_" in m or "tool" in low_body or "call" in low_body or "calling" in low_body)
+            ]
+            if tool_like and any(t not in allowed_tool_names for t in tool_like):
+                return ""
+            if ("rename_chat" in low_body or "chat's title" in low_body or "chat title" in low_body) and "rename_chat" not in allowed_tool_names:
+                return ""
+        return match.group(0)
+
+    out = _SYSTEM_REMINDER_RE.sub(_filter_reminder, text)
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    return out if out else strip_ide_wrapper_tags(text)
+
+
+def sanitize_tools_for_ollama(
+    tools: Optional[List[Dict[str, Any]]],
+) -> Tuple[List[Dict[str, Any]], set[str]]:
+    """Normalise une liste d'outils OpenAI (format standard ou plat Responses API) pour Ollama.
+
+    Supprime les champs/types non supportés qui provoquent HTTP 400 ou perturbent les modèles locaux.
+    """
+    if not tools:
+        return [], set()
+
+    clean_tools: List[Dict[str, Any]] = []
+    valid_names: set[str] = set()
+
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        t_type = str(t.get("type") or "function").strip().lower()
+        fn_raw: Optional[Dict[str, Any]] = None
+        if isinstance(t.get("function"), dict):
+            fn_raw = t["function"]
+        elif t_type == "function" and t.get("name"):
+            # Format plat OpenAI Responses API : {"type": "function", "name": ..., "parameters": ...}
+            fn_raw = t
+        else:
+            # Ignore les outils propriétaires non-function sans schéma (ex. web_search_preview, code_interpreter)
+            continue
+
+        name = str(fn_raw.get("name") or "").strip()
+        if not name:
+            continue
+
+        desc = fn_raw.get("description")
+        desc_str = "" if desc is None else str(desc)
+
+        params = fn_raw.get("parameters")
+        if not isinstance(params, dict):
+            params = {"type": "object", "properties": {}}
+        else:
+            params = dict(params)
+            if "type" not in params:
+                params["type"] = "object"
+            if params.get("properties") is None:
+                params["properties"] = {}
+            if params.get("required") is None:
+                params.pop("required", None)
+
+        clean_fn: Dict[str, Any] = {
+            "name": name,
+            "description": desc_str,
+            "parameters": params,
+        }
+        clean_tools.append({"type": "function", "function": clean_fn})
+        valid_names.add(name)
+
+    return clean_tools, valid_names
+
+
+def is_phantom_tool_json_leak(content: str, allowed_tool_names: Optional[set[str]] = None) -> bool:
+    """Détecte si un modèle a sorti en texte brut un faux appel d'outil JSON non valide (ex. rename_chat absent)."""
+    raw = strip_think_tags(content or "").strip()
+    if not raw or not (raw.startswith("{") or raw.startswith("```") or "<tool_call" in raw.lower()):
+        return False
+    obj = _extract_first_json_object(raw)
+    if not obj:
+        return False
+    cand_name = str(obj.get("name") or obj.get("tool") or "").strip()
+    has_args = any(k in obj for k in ("arguments", "parameters", "args"))
+    if cand_name and has_args:
+        if allowed_tool_names is None or cand_name not in allowed_tool_names:
+            return True
+    return False
+
+
+def normalize_ollama_messages_for_tools(
+    messages: List[Dict[str, Any]],
+    allowed_tool_names: Optional[set[str]] = None,
+    strip_all_reminders: bool = False,
+) -> List[Dict[str, Any]]:
+    """Convertit des messages OpenAI (`developer`, `tool_calls`, `role: tool`, multimodal, wrappers IDE) pour Ollama.
+
+    - Convertit `developer` → `system` et fusionne les messages `system` initiaux (évite les crashs de templates).
+    - Retrouve automatiquement `tool_name` à partir de `tool_call_id` quand le client OpenAI omet `name`.
+    - Filtre les `<system_reminder>` perturbateurs (ex. outils absents de `tools`).
+    """
+    call_id_to_name: Dict[str, str] = {}
+    raw_out: List[Dict[str, Any]] = []
+
     for m in messages:
-        role = m.get("role", "user")
+        role = str(m.get("role") or "user").strip().lower()
         if role == "developer":
             role = "system"
+        elif role not in ("system", "user", "assistant", "tool"):
+            role = "user"
+
         content = m.get("content")
         if isinstance(content, list):
             parts = []
             for item in content:
                 if isinstance(item, str):
                     parts.append(item)
-                elif isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
-                    parts.append(str(item.get("text") or ""))
+                elif isinstance(item, dict):
+                    itype = str(item.get("type") or "").lower()
+                    if itype in ("text", "input_text", "output_text"):
+                        parts.append(str(item.get("text") or ""))
+                    elif itype in ("image_url", "input_image"):
+                        parts.append("[image jointe]")
             content_str = "\n".join(p for p in parts if p)
         else:
             content_str = "" if content is None else str(content)
+
+        if role == "user" and content_str:
+            content_str = sanitize_user_message_for_model(
+                content_str,
+                allowed_tool_names=allowed_tool_names,
+                strip_all_reminders=strip_all_reminders,
+            )
 
         entry: Dict[str, Any] = {"role": role, "content": content_str}
 
         if role == "assistant" and m.get("tool_calls"):
             ollama_tcs = []
             for tc in m["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
                 fn = tc.get("function") or {}
-                raw_args = fn.get("arguments", {})
+                fn_name = str(fn.get("name") or tc.get("name") or "").strip()
+                tc_id = str(tc.get("id") or tc.get("call_id") or "").strip()
+                if tc_id and fn_name:
+                    call_id_to_name[tc_id] = fn_name
+                raw_args = fn.get("arguments", tc.get("arguments", {}))
                 if isinstance(raw_args, str):
                     try:
                         parsed_args = json.loads(raw_args) if raw_args.strip() else {}
@@ -226,41 +399,110 @@ def normalize_ollama_messages_for_tools(messages: List[Dict[str, Any]]) -> List[
                     parsed_args = raw_args
                 else:
                     parsed_args = {}
-                ollama_tcs.append({
-                    "function": {
-                        "name": fn.get("name", ""),
-                        "arguments": parsed_args,
-                    }
-                })
+                if not isinstance(parsed_args, dict):
+                    parsed_args = {"value": parsed_args}
+                if fn_name:
+                    ollama_tcs.append({
+                        "function": {
+                            "name": fn_name,
+                            "arguments": parsed_args,
+                        }
+                    })
             if ollama_tcs:
                 entry["tool_calls"] = ollama_tcs
 
         if role == "tool":
-            if m.get("name"):
-                entry["tool_name"] = str(m["name"])
-            if m.get("tool_call_id"):
-                entry["tool_call_id"] = str(m["tool_call_id"])
+            tc_id = str(m.get("tool_call_id") or m.get("call_id") or "").strip()
+            t_name = str(m.get("name") or m.get("tool_name") or "").strip()
+            if not t_name and tc_id and tc_id in call_id_to_name:
+                t_name = call_id_to_name[tc_id]
+            if t_name:
+                entry["tool_name"] = t_name
+            if tc_id:
+                entry["tool_call_id"] = tc_id
 
-        out.append(entry)
+        raw_out.append(entry)
+
+    # Fusionne les messages `system` en un seul bloc en tête (compatibilité stricte tous modèles Ollama)
+    sys_parts: List[str] = []
+    non_sys: List[Dict[str, Any]] = []
+    for entry in raw_out:
+        if entry["role"] == "system":
+            if entry["content"].strip():
+                sys_parts.append(entry["content"].strip())
+        else:
+            non_sys.append(entry)
+
+    out: List[Dict[str, Any]] = []
+    if sys_parts:
+        out.append({"role": "system", "content": "\n\n".join(sys_parts)})
+    out.extend(non_sys)
     return out
+
+
+def _append_tool_call_from_dict(
+    obj: Dict[str, Any],
+    allowed_tool_names: Optional[set[str]],
+    result: List[Dict[str, Any]],
+) -> None:
+    cand_name = str(obj.get("name") or obj.get("tool") or obj.get("function") or "").strip()
+    if isinstance(obj.get("function"), dict):
+        cand_name = str(obj["function"].get("name") or cand_name).strip()
+        cand_args = obj["function"].get("arguments", {})
+    else:
+        cand_args = obj.get("arguments")
+        if cand_args is None:
+            cand_args = obj.get("parameters")
+        if cand_args is None:
+            cand_args = obj.get("args")
+        if cand_args is None:
+            cand_args = {}
+    if not cand_name:
+        return
+    if allowed_tool_names and cand_name not in allowed_tool_names:
+        return
+    if isinstance(cand_args, str):
+        try:
+            parsed = json.loads(cand_args)
+            args_str = json.dumps(parsed if isinstance(parsed, dict) else {"value": parsed}, ensure_ascii=False)
+        except Exception:
+            args_str = cand_args
+    else:
+        args_str = json.dumps(cand_args if isinstance(cand_args, dict) else {}, ensure_ascii=False)
+    result.append({
+        "id": str(obj.get("id") or f"call_{uuid.uuid4().hex[:12]}"),
+        "type": "function",
+        "function": {
+            "name": cand_name,
+            "arguments": args_str,
+        },
+    })
 
 
 def extract_openai_tool_calls(
     ollama_msg: Dict[str, Any],
     allowed_tool_names: Optional[set[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Extrait les `tool_calls` au format OpenAI strict depuis une réponse Ollama (avec fallback JSON texte)."""
+    """Extrait les `tool_calls` au format OpenAI strict depuis une réponse Ollama.
+
+    Supporte :
+    1. `ollama_msg["tool_calls"]` natifs (un ou plusieurs appels).
+    2. Blocs `<tool_call>{...}</tool_call>` / `<function_call>{...}</function_call>` (Qwen / Hermes).
+    3. Fallback JSON objet ou tableau `[{"name": "...", "arguments": {...}}]` dans `content`.
+    """
     result: List[Dict[str, Any]] = []
     raw_calls = ollama_msg.get("tool_calls") or []
 
     for tc in raw_calls:
+        if not isinstance(tc, dict):
+            continue
         fn = tc.get("function") or {}
-        name = str(fn.get("name") or "").strip()
+        name = str(fn.get("name") or tc.get("name") or "").strip()
         if not name:
             continue
         if allowed_tool_names and name not in allowed_tool_names:
             continue
-        args = fn.get("arguments", {})
+        args = fn.get("arguments", tc.get("arguments", {}))
         if isinstance(args, str):
             args_str = args
         else:
@@ -274,22 +516,41 @@ def extract_openai_tool_calls(
     if result:
         return result
 
-    # Fallback pour petits modèles qui écrivent `{"name": "...", "arguments": {...}}` dans `content`
-    content = (ollama_msg.get("content") or "").strip()
-    if content and allowed_tool_names:
-        obj = _extract_first_json_object(content)
-        if obj:
-            cand_name = str(obj.get("name") or obj.get("tool") or obj.get("function") or "").strip()
-            if cand_name in allowed_tool_names:
-                cand_args = obj.get("arguments") or obj.get("parameters") or obj.get("args") or {}
-                if not isinstance(cand_args, dict):
-                    cand_args = {}
-                result.append({
-                    "id": f"call_{uuid.uuid4().hex[:12]}",
-                    "type": "function",
-                    "function": {
-                        "name": cand_name,
-                        "arguments": json.dumps(cand_args, ensure_ascii=False),
-                    },
-                })
+    content = strip_think_tags(ollama_msg.get("content") or "").strip()
+    if not content or not allowed_tool_names:
+        return result
+
+    # 2. Blocs <tool_call>...</tool_call> ou <function_call>...</function_call> (multi-appels supportés)
+    tag_matches = _TOOL_CALL_TAG_RE.findall(content)
+    for block in tag_matches:
+        try:
+            parsed_blk = json.loads(block)
+        except Exception:
+            parsed_blk = _extract_first_json_object(block)
+        if isinstance(parsed_blk, dict):
+            _append_tool_call_from_dict(parsed_blk, allowed_tool_names, result)
+        elif isinstance(parsed_blk, list):
+            for item in parsed_blk:
+                if isinstance(item, dict):
+                    _append_tool_call_from_dict(item, allowed_tool_names, result)
+    if result:
+        return result
+
+    # 3. Fallback JSON tableau ou objet unique dans `content`
+    cleaned = strip_markdown_fence(content)
+    if cleaned.startswith("["):
+        try:
+            arr = json.loads(cleaned)
+            if isinstance(arr, list):
+                for item in arr:
+                    if isinstance(item, dict):
+                        _append_tool_call_from_dict(item, allowed_tool_names, result)
+        except Exception:
+            pass
+        if result:
+            return result
+
+    obj = _extract_first_json_object(content)
+    if obj:
+        _append_tool_call_from_dict(obj, allowed_tool_names, result)
     return result

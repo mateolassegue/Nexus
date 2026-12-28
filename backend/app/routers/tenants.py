@@ -12,6 +12,7 @@ from app.models import (
     AuditLog,
     Connector,
     Incident,
+    PromptTrace,
     TelemetryEvent,
     Tenant,
     User,
@@ -270,6 +271,13 @@ def get_dashboard(
             .order_by(TelemetryEvent.timestamp.asc())
             .all()
         )
+        traces_24h = (
+            db.query(PromptTrace)
+            .filter(PromptTrace.created_at >= datetime.now(timezone.utc) - timedelta(hours=24))
+            .order_by(PromptTrace.created_at.asc())
+            .all()
+        )
+        all_traces = db.query(PromptTrace).all()
         return _build_dashboard_payload(
             scope="platform",
             tenant=None,
@@ -279,6 +287,8 @@ def get_dashboard(
             open_incidents=open_incidents,
             events=events,
             db=db,
+            traces_24h=traces_24h,
+            all_traces=all_traces,
         )
 
     eff_tenant_id = resolve_effective_tenant_id(user, tenant_id)
@@ -303,6 +313,16 @@ def get_dashboard(
         .order_by(TelemetryEvent.timestamp.asc())
         .all()
     )
+    traces_24h = (
+        db.query(PromptTrace)
+        .filter(
+            PromptTrace.tenant_id == eff_tenant_id,
+            PromptTrace.created_at >= datetime.now(timezone.utc) - timedelta(hours=24),
+        )
+        .order_by(PromptTrace.created_at.asc())
+        .all()
+    )
+    all_traces = db.query(PromptTrace).filter(PromptTrace.tenant_id == eff_tenant_id).all()
     return _build_dashboard_payload(
         scope="tenant",
         tenant=_serialize_tenant(tenant, db).model_dump(),
@@ -312,10 +332,26 @@ def get_dashboard(
         open_incidents=open_incidents,
         events=events,
         db=db,
+        traces_24h=traces_24h,
+        all_traces=all_traces,
     )
 
 
-def _build_dashboard_payload(scope, tenant, tenants, chains, connectors, open_incidents, events, db: Session):
+def _build_dashboard_payload(
+    scope,
+    tenant,
+    tenants,
+    chains,
+    connectors,
+    open_incidents,
+    events,
+    db: Session,
+    traces_24h=None,
+    all_traces=None,
+):
+    traces_24h = traces_24h or []
+    all_traces = all_traces or []
+
     if any(c.status == "down" for c in chains):
         global_status = "down"
     elif any(c.status == "degraded" for c in chains):
@@ -323,22 +359,51 @@ def _build_dashboard_payload(scope, tenant, tenants, chains, connectors, open_in
     else:
         global_status = "operational"
 
-    total_tokens = sum(c.total_tokens for c in chains)
-    total_executions = sum(c.total_executions for c in chains)
-    avg_latency = int(sum(c.avg_latency_ms for c in chains) / len(chains)) if chains else 0
-    avg_success = round(sum(c.success_rate for c in chains) / len(chains), 1) if chains else 100.0
+    chain_tokens = sum(c.total_tokens for c in chains)
+    chain_executions = sum(c.total_executions for c in chains)
+    trace_tokens = sum(max(0, int(t.total_tokens or 0)) for t in all_traces)
+    trace_executions = len(all_traces)
+
+    total_tokens = max(chain_tokens, trace_tokens)
+    total_executions = max(chain_executions, trace_executions)
+
+    finished_traces = [t for t in all_traces if t.status in ("completed", "failed", "error")]
+    trace_latencies = [int(t.total_latency_ms or 0) for t in finished_traces if (t.total_latency_ms or 0) > 0]
+    if trace_latencies:
+        avg_latency = int(sum(trace_latencies) / len(trace_latencies))
+    else:
+        avg_latency = int(sum(c.avg_latency_ms for c in chains) / len(chains)) if chains else 0
+
+    if finished_traces:
+        ok_traces = sum(1 for t in finished_traces if t.status == "completed")
+        avg_success = round((ok_traces / len(finished_traces)) * 100.0, 1)
+    else:
+        avg_success = round(sum(c.success_rate for c in chains) / len(chains), 1) if chains else 100.0
+
     online_connectors = sum(1 for c in connectors if c.status == "online")
 
-    # Agrégation horaire pour Recharts
+    # Agrégation horaire pour Recharts (TelemetryEvent + repli/complément PromptTrace)
     buckets = {}
-    for ev in events:
-        hour_key = ev.timestamp.strftime("%Hh")
-        b = buckets.setdefault(hour_key, {"hour": hour_key, "latencies": [], "tokens": 0, "errors": 0, "calls": 0})
-        b["latencies"].append(min(ev.latency_ms, 5000))
-        b["tokens"] += ev.tokens_in + ev.tokens_out
-        b["calls"] += 1
-        if ev.status_code >= 400:
-            b["errors"] += 1
+    if events:
+        for ev in events:
+            hour_key = ev.timestamp.strftime("%Hh")
+            b = buckets.setdefault(hour_key, {"hour": hour_key, "latencies": [], "tokens": 0, "errors": 0, "calls": 0})
+            b["latencies"].append(min(ev.latency_ms, 60000))
+            b["tokens"] += ev.tokens_in + ev.tokens_out
+            b["calls"] += 1
+            if ev.status_code >= 400:
+                b["errors"] += 1
+    else:
+        for tr in traces_24h:
+            if not tr.created_at:
+                continue
+            hour_key = tr.created_at.strftime("%Hh")
+            b = buckets.setdefault(hour_key, {"hour": hour_key, "latencies": [], "tokens": 0, "errors": 0, "calls": 0})
+            b["latencies"].append(min(int(tr.total_latency_ms or 0), 60000))
+            b["tokens"] += max(0, int(tr.total_tokens or 0))
+            b["calls"] += 1
+            if tr.status not in ("completed", "running"):
+                b["errors"] += 1
 
     chart_series = [
         {

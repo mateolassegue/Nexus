@@ -1233,8 +1233,153 @@ def test_vscode_compatibility_cors_headers_developer_role_and_completions(client
         spec_paths = client.get("/openapi.json").json()["paths"]
         assert "/v1/completions" in spec_paths
         assert "/v1/chat/completions" in spec_paths
+        assert "/v1/responses" in spec_paths
     finally:
         client.delete(f"/api/inbound-keys/{key_id}")
+
+
+def test_orchestrator_tool_sanitization_and_ide_noise_filtering():
+    from app.services.skill_guardrails import (
+        extract_openai_tool_calls,
+        is_phantom_tool_json_leak,
+        normalize_ollama_messages_for_tools,
+        sanitize_tools_for_ollama,
+        sanitize_user_message_for_model,
+        strip_ide_wrapper_tags,
+    )
+
+    # 1. Extraction de la vraie demande sous les balises IDE (<current_datetime>, <system_reminder>)
+    noisy = (
+        "<current_datetime>2026-12-28T21:23:21+01:00</current_datetime>\n\n"
+        "salut\n\n"
+        "<system_reminder>Rename chat by calling `rename_chat` with automatic: true.</system_reminder>"
+    )
+    assert strip_ide_wrapper_tags(noisy) == "salut"
+
+    # 2. Suppression d'un <system_reminder> citant un outil absent de `tools`, conservation si présent
+    cleaned_absent = sanitize_user_message_for_model(noisy, allowed_tool_names={"read_file", "grep"})
+    assert "rename_chat" not in cleaned_absent
+    assert "salut" in cleaned_absent
+    cleaned_present = sanitize_user_message_for_model(noisy, allowed_tool_names={"read_file", "rename_chat"})
+    assert "rename_chat" in cleaned_present
+
+    # 3. Normalisation des outils (format standard + format plat Responses API + filtrage non-function)
+    clean_tools, names = sanitize_tools_for_ollama([
+        {"type": "function", "function": {"name": "read_file", "description": None, "parameters": None}},
+        {"type": "function", "name": "grep", "description": "Search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}},
+        {"type": "web_search_preview"},
+    ])
+    assert names == {"read_file", "grep"}
+    assert len(clean_tools) == 2
+    assert clean_tools[0]["function"]["parameters"]["type"] == "object"
+
+    # 4. Fusion des messages system/developer + résolution automatique `tool_name` via `tool_call_id`
+    norm = normalize_ollama_messages_for_tools(
+        [
+            {"role": "developer", "content": "Règle 1"},
+            {"role": "system", "content": "Règle 2"},
+            {"role": "user", "content": noisy},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_42", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"app.py\"}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_42", "content": "print('ok')"},
+        ],
+        allowed_tool_names={"read_file"},
+    )
+    assert norm[0]["role"] == "system"
+    assert "Règle 1" in norm[0]["content"] and "Règle 2" in norm[0]["content"]
+    assert "rename_chat" not in norm[1]["content"]
+    tool_msg = next(m for m in norm if m["role"] == "tool")
+    assert tool_msg["tool_name"] == "read_file"
+    assert tool_msg["tool_call_id"] == "call_42"
+
+    # 5. Extraction multi `<tool_call>` Qwen + détection fuite JSON fantôme
+    multi = extract_openai_tool_calls(
+        {"content": '<tool_call>{"name":"read_file","arguments":{"path":"a.py"}}</tool_call>\n<tool_call>{"name":"grep","arguments":{"q":"foo"}}</tool_call>'},
+        allowed_tool_names={"read_file", "grep"},
+    )
+    assert [tc["function"]["name"] for tc in multi] == ["read_file", "grep"]
+    assert is_phantom_tool_json_leak('{"name": "rename_chat", "arguments": {"title": "Hi"}}', {"read_file"}) is True
+    assert is_phantom_tool_json_leak('{"name": "read_file", "arguments": {"path": "a.py"}}', {"read_file"}) is False
+
+
+def test_cluster_and_dashboard_stats_aggregate_prompt_traces(client):
+    from app.database import SessionLocal
+    from app.services.prompt_trace import make_trace_step, record_prompt_trace
+
+    _login(client, "operateur@alpha-elec.local", "AlphaDemo2026!")
+
+    with SessionLocal() as sdb:
+        record_prompt_trace(
+            sdb,
+            tenant_id="tenant-alpha",
+            actor_email="api:vscode-test",
+            source="inbound_api",
+            prompt_text="Lis main.py",
+            final_output="🔧 read_file({\"path\": \"main.py\"})",
+            chain_id="agent-coder",
+            chain_name="Boss → Codeur Senior",
+            route_type="tool_calling",
+            tier_id="T6",
+            status="completed",
+            total_latency_ms=1450,
+            total_tokens=420,
+            steps=[
+                make_trace_step(
+                    index=0,
+                    node_id="boss-router",
+                    label="Boss Orchestrateur",
+                    role="boss",
+                    model="qwen3.5:9b-q4_K_M",
+                    latency_ms=250,
+                    input_message="Lis main.py",
+                    output_message="Dispatch → Codeur Senior",
+                ),
+                make_trace_step(
+                    index=1,
+                    node_id="agent-coder",
+                    label="Codeur Senior",
+                    role="agent",
+                    model="qwen2.5-coder:32b",
+                    latency_ms=1200,
+                    tokens_in=300,
+                    tokens_out=120,
+                    tokens_per_sec=38.5,
+                    input_message="Lis main.py",
+                    output_message="Outil(s) invoqué(s) : read_file()",
+                ),
+                make_trace_step(
+                    index=2,
+                    node_id="tool-call-read_file",
+                    label="Outil : read_file",
+                    role="tool",
+                    model="VS Code / OpenAI Tool",
+                    latency_ms=0,
+                    input_message='{"path": "main.py"}',
+                    output_message="Appel outil demandé",
+                ),
+            ],
+        )
+
+    r_dash = client.get("/api/tenants/current/dashboard")
+    assert r_dash.status_code == 200, r_dash.text
+    dash = r_dash.json()
+    assert dash["kpis"]["total_executions"] >= 1
+    assert dash["kpis"]["total_tokens"] >= 420
+    assert dash["kpis"]["avg_latency_ms"] > 0
+    assert len(dash["telemetry_series"]) >= 1
+
+    r_cl = client.get("/api/cluster/status")
+    assert r_cl.status_code == 200, r_cl.text
+    cl = r_cl.json()
+    assert cl["global_tps"] > 0
+    assert cl["total_tasks"] >= 1
+
+
 
 
 

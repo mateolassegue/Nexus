@@ -6,6 +6,7 @@ import {
   ArrowRight,
   BarChart3,
   Check,
+  Download,
   Eraser,
   Package,
   Send,
@@ -322,15 +323,23 @@ export const CockpitPage: React.FC = () => {
   useEffect(() => {
     loadData();
     const poll = setInterval(() => {
-      apiFetch<ClusterStatus>('/api/cluster/status')
-        .then((cl) => {
-          setCluster(cl);
-          pushSample(cl);
+      Promise.all([
+        apiFetch<ClusterStatus>('/api/cluster/status').catch(() => null),
+        apiFetch<DashboardData>(withTenantParam('/api/tenants/current/dashboard', effTenant)).catch(() => null),
+        apiFetch<AgentChain[]>(withTenantParam('/api/chains', effTenant)).catch(() => null),
+      ])
+        .then(([cl, dash, chList]) => {
+          if (cl) {
+            setCluster(cl);
+            pushSample(cl);
+          }
+          if (dash) setDashMetrics(dash);
+          if (chList) setChains(chList);
         })
         .catch(() => {});
     }, 6000);
     return () => clearInterval(poll);
-  }, [loadData, pushSample]);
+  }, [loadData, pushSample, effTenant]);
 
   useEffect(() => {
     if (activeChainId) loadChefHistory(activeChainId);
@@ -398,6 +407,63 @@ export const CockpitPage: React.FC = () => {
     () => (cluster?.models || []).find((m) => m.id === selectedModelId),
     [cluster, selectedModelId],
   );
+
+  const findClusterModel = useCallback(
+    (modelName?: string): ClusterModel | undefined => {
+      const target = (modelName || '').trim();
+      if (!target || !cluster?.models) return undefined;
+      return cluster.models.find(
+        (m) =>
+          m.name === target ||
+          (!target.includes(':') && m.name === `${target}:latest`) ||
+          (target.endsWith(':latest') && m.name === target.slice(0, -7)),
+      );
+    },
+    [cluster],
+  );
+
+  const findActivePull = useCallback(
+    (modelName?: string) => {
+      const target = (modelName || '').trim();
+      if (!target || !cluster?.model_pulls) return undefined;
+      return cluster.model_pulls.find(
+        (p) =>
+          (p.status === 'starting' || p.status === 'downloading') &&
+          (p.model === target ||
+            (!target.includes(':') && p.model === `${target}:latest`) ||
+            (target.endsWith(':latest') && p.model === target.slice(0, -7))),
+      );
+    },
+    [cluster],
+  );
+
+  const isNodeModelMissing = useCallback(
+    (node: ChainNodeDTO): boolean => {
+      const mdl = (node.data?.model || '').trim();
+      if (!mdl || !cluster) return false;
+      if (!['agent', 'rag', 'tool'].includes(node.data?.node_type)) return false;
+      return !findClusterModel(mdl);
+    },
+    [cluster, findClusterModel],
+  );
+
+  const handlePullModel = async (modelName: string) => {
+    const mdl = modelName.trim();
+    if (!mdl) return;
+    setBusyModel(mdl);
+    try {
+      await apiFetch('/api/cluster/models/pull', {
+        method: 'POST',
+        body: JSON.stringify({ model: mdl }),
+      });
+      await loadData();
+      notify(`Modèle ${mdl} installé dans Ollama.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Échec de l’installation.');
+    } finally {
+      setBusyModel(null);
+    }
+  };
 
   const handleLoadModel = async (modelName: string) => {
     setBusyModel(modelName);
@@ -1017,6 +1083,18 @@ export const CockpitPage: React.FC = () => {
               {chains.map((chain) => {
                 const isDown = chain.status === 'down';
                 const isSelectedChain = chain.id === activeChainId;
+                const missingInChain = Array.from(
+                  new Set(
+                    chain.nodes
+                      .filter((n) => isNodeModelMissing(n))
+                      .map((n) => (n.data.model || '').trim())
+                      .filter(Boolean),
+                  ),
+                );
+                const pullingInChain = missingInChain
+                  .map((m) => findActivePull(m))
+                  .filter((p): p is NonNullable<typeof p> => Boolean(p));
+                const notInstalledCount = missingInChain.filter((m) => !findActivePull(m)).length;
                 return (
                   <div
                     key={chain.id}
@@ -1029,13 +1107,15 @@ export const CockpitPage: React.FC = () => {
                     className={`cursor-pointer rounded-md border p-3 transition ${
                       isDown
                         ? 'border-error/60 bg-error-container/15'
-                        : isSelectedChain
-                          ? 'border-primary/70 bg-surface-container-low'
-                          : 'border-outline-variant bg-surface-container-low hover:border-outline'
+                        : notInstalledCount > 0
+                          ? 'border-amber-500/60 bg-amber-500/5 hover:border-amber-400'
+                          : isSelectedChain
+                            ? 'border-primary/70 bg-surface-container-low'
+                            : 'border-outline-variant bg-surface-container-low hover:border-outline'
                     }`}
                   >
-                    <div className="mb-2.5 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-label text-xs font-semibold text-on-surface">
                           {chain.name}
                         </span>
@@ -1045,11 +1125,31 @@ export const CockpitPage: React.FC = () => {
                               ? 'bg-error-container text-on-error-container'
                               : chain.status === 'degraded'
                                 ? 'bg-tertiary-container text-on-tertiary-container'
-                                : 'bg-success-container text-on-success-container'
+                                : notInstalledCount > 0
+                                  ? 'bg-amber-500/20 text-amber-400'
+                                  : 'bg-success-container text-on-success-container'
                           }`}
                         >
-                          {isDown ? 'EN PANNE' : chain.status === 'degraded' ? 'LENT' : 'OPÉRATIONNEL'}
+                          {isDown
+                            ? 'EN PANNE'
+                            : chain.status === 'degraded'
+                              ? 'LENT'
+                              : notInstalledCount > 0
+                                ? 'MODÈLE MANQUANT'
+                                : 'OPÉRATIONNEL'}
                         </span>
+                        {pullingInChain.length > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-primary">
+                            <Download className="h-3 w-3 animate-bounce" />
+                            Téléchargement ({Math.round(pullingInChain[0].percent)} %)
+                          </span>
+                        )}
+                        {notInstalledCount > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-400">
+                            <AlertTriangle className="h-3 w-3" />
+                            {notInstalledCount} non installé{notInstalledCount > 1 ? 's' : ''}
+                          </span>
+                        )}
                       </div>
                       <span className="font-mono text-[11px] tabular-nums text-on-surface-variant">
                         v{chain.version} • {chain.avg_latency_ms} ms
@@ -1059,7 +1159,9 @@ export const CockpitPage: React.FC = () => {
                     <div className="flex flex-wrap items-center gap-2.5">
                       {chain.nodes.map((node, idx) => {
                         const nDown = node.data.status === 'down';
-                        const matching = cluster?.models.find((m) => m.name === node.data.model);
+                        const matching = findClusterModel(node.data.model);
+                        const activePull = !matching ? findActivePull(node.data.model) : undefined;
+                        const isModelMissing = isNodeModelMissing(node);
                         const isModelLoaded = matching ? matching.active : false;
                         const isModelResting = matching ? !matching.active : false;
                         const agentMatch = activeAgents.find((a) => a.id === `${chain.id}-${node.id}`);
@@ -1079,43 +1181,74 @@ export const CockpitPage: React.FC = () => {
                                   setSelectedChainNode(node);
                                 }
                               }}
-                              title={`Voir les statistiques de ${node.data.label}`}
+                              title={
+                                isModelMissing
+                                  ? `Modèle ${node.data.model} non installé — cliquer pour installer`
+                                  : `Voir les statistiques de ${node.data.label}`
+                              }
                               className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition ${
                                 selectedChainNode?.id === node.id || (matching && selectedModelId === matching.id)
                                   ? 'border-primary ring-2 ring-primary/30 bg-primary-fixed/50'
                                   : nDown
                                     ? 'border-error bg-error-container/30 text-on-error-container'
-                                    : isModelLoaded
-                                      ? 'border-success/80 bg-primary-fixed/40 hover:bg-primary-fixed'
-                                      : isModelResting
-                                        ? 'border-dashed border-outline-variant bg-surface-container-lowest/70 opacity-75 hover:opacity-100 hover:border-primary'
-                                        : 'border-outline-variant bg-surface-container-lowest hover:border-secondary'
+                                    : activePull
+                                      ? 'border-dashed border-primary bg-primary/10'
+                                      : isModelMissing
+                                        ? 'border-dashed border-amber-500/80 bg-amber-500/10 hover:border-amber-400'
+                                        : isModelLoaded
+                                          ? 'border-success/80 bg-primary-fixed/40 hover:bg-primary-fixed'
+                                          : isModelResting
+                                            ? 'border-dashed border-outline-variant bg-surface-container-lowest/70 opacity-75 hover:opacity-100 hover:border-primary'
+                                            : 'border-outline-variant bg-surface-container-lowest hover:border-secondary'
                               }`}
                             >
                               <div className="relative flex h-11 w-11 shrink-0 items-center justify-center">
                                 <PixelAgentSprite avatar={avatarSpec} size={38} active={isModelLoaded} />
                                 {nDown ? (
                                   <AlertTriangle className="absolute -right-1 -top-1 h-3.5 w-3.5 text-error" />
+                                ) : activePull ? (
+                                  <Download className="absolute -right-1 -top-1 h-3.5 w-3.5 animate-bounce text-primary" />
+                                ) : isModelMissing ? (
+                                  <AlertTriangle className="absolute -right-1 -top-1 h-3.5 w-3.5 text-amber-400" />
                                 ) : isModelLoaded ? (
                                   <span className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full border-2 border-surface-container-lowest bg-success" />
                                 ) : isModelResting ? (
                                   <span className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full border-2 border-surface-container-lowest bg-outline" />
                                 ) : null}
                               </div>
-                              <span className="font-headline text-xs font-semibold text-on-surface">
-                                {node.data.label}
-                              </span>
+                              <div className="min-w-0">
+                                <div className="font-headline text-xs font-semibold text-on-surface">
+                                  {node.data.label}
+                                </div>
+                                {activePull ? (
+                                  <div className="mt-0.5 flex items-center gap-1 font-mono text-[10px] font-semibold text-primary">
+                                    <span className="truncate max-w-[120px]">{node.data.model}</span>
+                                    <span>• {Math.round(activePull.percent)}%</span>
+                                  </div>
+                                ) : isModelMissing ? (
+                                  <div className="mt-0.5 flex items-center gap-1.5">
+                                    <span className="truncate max-w-[110px] font-mono text-[10px] text-on-surface-variant">
+                                      {node.data.model}
+                                    </span>
+                                    <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-bold text-amber-400">
+                                      Non installé
+                                    </span>
+                                  </div>
+                                ) : null}
+                              </div>
                             </button>
                             {idx < chain.nodes.length - 1 && (
                               <ArrowRight
                                 className={`h-4 w-4 shrink-0 ${
                                   nDown
                                     ? 'text-error'
-                                    : isModelLoaded
-                                      ? 'text-success'
-                                      : isModelResting
-                                        ? 'text-outline'
-                                        : 'text-secondary'
+                                    : isModelMissing
+                                      ? 'text-amber-400'
+                                      : isModelLoaded
+                                        ? 'text-success'
+                                        : isModelResting
+                                          ? 'text-outline'
+                                          : 'text-secondary'
                                 }`}
                               />
                             )}
@@ -1337,19 +1470,68 @@ export const CockpitPage: React.FC = () => {
                   Agents ({inspectedChain.nodes.length})
                 </div>
                 <div className="space-y-1.5">
-                  {inspectedChain.nodes.map((n) => (
-                    <div
-                      key={n.id}
-                      className="flex items-center justify-between gap-2 rounded-md border border-outline-variant bg-surface-container-low px-2.5 py-1.5 text-[11px]"
-                    >
-                      <span className="truncate font-medium text-on-surface">{n.data.label}</span>
-                      {n.data.model && (
-                        <span className="shrink-0 font-mono text-[10px] text-primary">
-                          {n.data.model}
-                        </span>
-                      )}
-                    </div>
-                  ))}
+                  {inspectedChain.nodes.map((n) => {
+                    const mObj = findClusterModel(n.data.model);
+                    const pullObj = !mObj ? findActivePull(n.data.model) : undefined;
+                    const missing = isNodeModelMissing(n);
+                    return (
+                      <div
+                        key={n.id}
+                        className={`flex flex-col gap-1.5 rounded-md border px-2.5 py-2 text-[11px] ${
+                          missing
+                            ? 'border-amber-500/60 bg-amber-500/10'
+                            : 'border-outline-variant bg-surface-container-low'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium text-on-surface">{n.data.label}</span>
+                          {n.data.model && (
+                            <span
+                              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-semibold ${
+                                mObj?.active
+                                  ? 'bg-success-container text-on-success-container'
+                                  : mObj
+                                    ? 'bg-surface-container-high text-on-surface-variant'
+                                    : pullObj
+                                      ? 'bg-primary/20 text-primary'
+                                      : missing
+                                        ? 'bg-amber-500/20 text-amber-400'
+                                        : 'bg-surface-container-high text-on-surface-variant'
+                              }`}
+                            >
+                              {mObj?.active
+                                ? 'Actif'
+                                : mObj
+                                  ? 'Installé'
+                                  : pullObj
+                                    ? `Téléchargement ${Math.round(pullObj.percent)}%`
+                                    : missing
+                                      ? 'Non installé'
+                                      : 'OK'}
+                            </span>
+                          )}
+                        </div>
+                        {n.data.model && (
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-mono text-[10px] text-primary">
+                              {n.data.model}
+                            </span>
+                            {missing && !pullObj && (
+                              <button
+                                type="button"
+                                disabled={busyModel === n.data.model}
+                                onClick={() => handlePullModel(n.data.model!)}
+                                className="inline-flex shrink-0 items-center gap-1 rounded bg-primary px-2 py-0.5 text-[10px] font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-50"
+                              >
+                                <Download className="h-3 w-3" />
+                                {busyModel === n.data.model ? 'Installation…' : 'Installer'}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1483,10 +1665,20 @@ export const CockpitPage: React.FC = () => {
                     className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                       selectedChainNode.data.status === 'down'
                         ? 'bg-error-container text-on-error-container'
-                        : 'bg-success-container text-on-success-container'
+                        : findActivePull(selectedChainNode.data.model)
+                          ? 'bg-primary/20 text-primary'
+                          : isNodeModelMissing(selectedChainNode)
+                            ? 'bg-amber-500/20 text-amber-400'
+                            : 'bg-success-container text-on-success-container'
                     }`}
                   >
-                    {selectedChainNode.data.status === 'down' ? 'En panne' : 'Opérationnel'}
+                    {selectedChainNode.data.status === 'down'
+                      ? 'En panne'
+                      : findActivePull(selectedChainNode.data.model)
+                        ? `Téléchargement ${Math.round(findActivePull(selectedChainNode.data.model)!.percent)}%`
+                        : isNodeModelMissing(selectedChainNode)
+                          ? 'Non installé'
+                          : 'Opérationnel'}
                   </span>
                 </div>
 
@@ -1550,34 +1742,33 @@ export const CockpitPage: React.FC = () => {
                 </div>
               )}
 
+              {selectedChainNode.data.model && isNodeModelMissing(selectedChainNode) && (
+                <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-xs text-amber-300">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    Modèle non installé dans Ollama
+                  </div>
+                  <p className="mt-1 text-[11px] text-on-surface-variant">
+                    Le modèle <code className="font-mono text-on-surface">{selectedChainNode.data.model}</code> n&apos;est pas encore téléchargé localement.
+                  </p>
+                </div>
+              )}
+
               <p className="text-xs leading-relaxed text-on-surface-variant">{selectedChainNode.data.role}</p>
 
-              {selectedChainNode.data.model &&
-                (cluster?.missing_models || []).includes(selectedChainNode.data.model) && (
+              {selectedChainNode.data.model && isNodeModelMissing(selectedChainNode) && (
                   <button
                     type="button"
-                    disabled={busyModel === selectedChainNode.data.model}
-                    onClick={async () => {
-                      const mdl = selectedChainNode.data.model!;
-                      setBusyModel(mdl);
-                      try {
-                        await apiFetch('/api/cluster/models/pull', {
-                          method: 'POST',
-                          body: JSON.stringify({ model: mdl }),
-                        });
-                        await loadData();
-                        notify(`Modèle ${mdl} installé dans Ollama.`);
-                      } catch (err) {
-                        notify(err instanceof Error ? err.message : 'Échec de l’installation.');
-                      } finally {
-                        setBusyModel(null);
-                      }
-                    }}
-                    className="mt-auto w-full rounded-md bg-primary px-4 py-2.5 text-xs font-semibold text-on-primary transition hover:bg-primary-container hover:text-white disabled:opacity-50"
+                    disabled={busyModel === selectedChainNode.data.model || Boolean(findActivePull(selectedChainNode.data.model))}
+                    onClick={() => handlePullModel(selectedChainNode.data.model!)}
+                    className="mt-auto inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-primary px-4 py-2.5 text-xs font-semibold text-on-primary transition hover:bg-primary-container hover:text-white disabled:opacity-50"
                   >
-                    {busyModel === selectedChainNode.data.model
-                      ? 'Installation en cours…'
-                      : `Installer ${selectedChainNode.data.model}`}
+                    <Download className="h-3.5 w-3.5" />
+                    {findActivePull(selectedChainNode.data.model)
+                      ? `Téléchargement (${Math.round(findActivePull(selectedChainNode.data.model)!.percent)} %)...`
+                      : busyModel === selectedChainNode.data.model
+                        ? 'Installation en cours…'
+                        : `Installer ${selectedChainNode.data.model}`}
                   </button>
                 )}
             </div>
@@ -1874,9 +2065,22 @@ export const CockpitPage: React.FC = () => {
                           </div>
                         </div>
                         <div className="flex items-center justify-between gap-2 pt-1">
-                          <span className="font-mono text-[10px] font-semibold text-primary">
-                            {a.recommended_model} {a.use_rag ? '+ RAG' : ''}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-[10px] font-semibold text-primary">
+                              {a.recommended_model} {a.use_rag ? '+ RAG' : ''}
+                            </span>
+                            {cluster && (
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[9px] font-semibold ${
+                                  findClusterModel(a.recommended_model)
+                                    ? 'bg-success-container text-on-success-container'
+                                    : 'bg-amber-500/20 text-amber-400'
+                                }`}
+                              >
+                                {findClusterModel(a.recommended_model) ? 'Installé' : 'Non installé'}
+                              </span>
+                            )}
+                          </div>
                           <button
                             type="button"
                             disabled={deployingKey === a.key}
@@ -1918,9 +2122,22 @@ export const CockpitPage: React.FC = () => {
                           </p>
                         </div>
                         <div className="flex items-center justify-between gap-2 pt-1">
-                          <span className="font-mono text-[10px] text-primary">
-                            {t.preferred_model} · {t.agents_count} bloc(s){t.tier_id ? ` · ${t.tier_id}` : ''}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-[10px] text-primary">
+                              {t.preferred_model} · {t.agents_count} bloc(s){t.tier_id ? ` · ${t.tier_id}` : ''}
+                            </span>
+                            {cluster && t.preferred_model && (
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[9px] font-semibold ${
+                                  findClusterModel(t.preferred_model)
+                                    ? 'bg-success-container text-on-success-container'
+                                    : 'bg-amber-500/20 text-amber-400'
+                                }`}
+                              >
+                                {findClusterModel(t.preferred_model) ? 'Installé' : 'Non installé'}
+                              </span>
+                            )}
+                          </div>
                           <button
                             type="button"
                             disabled={deployingKey === t.key}

@@ -57,7 +57,11 @@ from app.services.skill_guardrails import (
     apply_skill_guardrails,
     check_python_syntax,
     extract_openai_tool_calls,
+    is_phantom_tool_json_leak,
     normalize_ollama_messages_for_tools,
+    sanitize_tools_for_ollama,
+    sanitize_user_message_for_model,
+    strip_ide_wrapper_tags,
     strip_think_tags,
 )
 from app.services.user_memory import (
@@ -68,6 +72,30 @@ from app.services.user_memory import (
 )
 from app.services.web_search import fetch_live_web_context, is_weather_query
 from app.services.ws_manager import ws_manager
+
+
+def _compute_ollama_num_ctx(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    model: str = "",
+) -> int:
+    """Calcule une fenêtre `num_ctx` suffisante pour VS Code / clients OpenAI (évite HTTP 400 > 4096 tokens)."""
+    try:
+        raw_chars = len(json.dumps(messages, ensure_ascii=False))
+        if tools:
+            raw_chars += len(json.dumps(tools, ensure_ascii=False))
+    except Exception:
+        raw_chars = sum(len(str(m.get("content") or "")) for m in messages)
+    est_tokens = (raw_chars // 3) + 2048
+    low_m = (model or "").lower()
+    is_heavy = any(tag in low_m for tag in (":24b", ":27b", ":30b", ":32b", ":70b"))
+    base_ctx = 16384 if is_heavy else 32768
+    max_ctx = 32768 if is_heavy else 65536
+    if est_tokens <= base_ctx:
+        return base_ctx
+    # Arrondi au palier 8k supérieur dans la limite du modèle
+    needed = ((est_tokens + 8191) // 8192) * 8192
+    return min(max_ctx, max(base_ctx, needed))
 
 
 def _extract_client_system_context(normalized_msgs: List[Dict[str, str]]) -> str:
@@ -1142,6 +1170,7 @@ def _live_orchestrated_sse_response(
                         "options": {
                             "temperature": resolved_ag["temperature"],
                             "num_predict": max(eff_max_tokens, 2048) if use_deep_think else eff_max_tokens,
+                            "num_ctx": _compute_ollama_num_ctx(ollama_msgs, model=used_model),
                         },
                     }
                     if need_json:
@@ -1663,6 +1692,7 @@ def _live_orchestrated_sse_response(
                             "options": {
                                 "temperature": payload_temperature if payload_temperature is not None else 0.2,
                                 "num_predict": eff_max_tokens,
+                                "num_ctx": _compute_ollama_num_ctx(ollama_messages, model=used_model),
                             },
                         },
                     ) as resp:
@@ -1789,22 +1819,35 @@ async def openai_chat_completions(
 
     # Extrait les messages complets (y compris `tool_calls` et `role: "tool"` pour VS Code / Cline / n8n)
     raw_messages = [m.model_dump(exclude_none=True) for m in payload.messages]
+    sanitized_tools, sanitized_tool_names = sanitize_tools_for_ollama(payload.tools)
     normalized_msgs = [
-        {"role": m.role, "content": _extract_text_content(m.content)}
+        {
+            "role": "system" if m.role == "developer" else m.role,
+            "content": (
+                sanitize_user_message_for_model(
+                    _extract_text_content(m.content),
+                    allowed_tool_names=sanitized_tool_names if sanitized_tools else set(),
+                    strip_all_reminders=not bool(sanitized_tools),
+                )
+                if m.role == "user"
+                else _extract_text_content(m.content)
+            ),
+        }
         for m in payload.messages
     ]
     user_msgs = [m["content"] for m in normalized_msgs if m["role"] == "user" and m["content"].strip()]
-    prompt = user_msgs[-1] if user_msgs else (normalized_msgs[-1]["content"] if normalized_msgs else "")
+    raw_prompt = user_msgs[-1] if user_msgs else (normalized_msgs[-1]["content"] if normalized_msgs else "")
+    prompt = strip_ide_wrapper_tags(raw_prompt)
     if not prompt.strip() and not any(m.get("role") == "tool" for m in raw_messages):
         raise HTTPException(status_code=400, detail="Aucun message utilisateur fourni.")
 
     eff_max_tokens = payload.max_completion_tokens or payload.max_tokens or 1024
     has_tool_results = any(m.get("role") == "tool" for m in raw_messages)
-    raw_has_tools = bool(payload.tools)
-    # Ignore le pack d'outils natifs passifs injecté par Open WebUI v0.14+ (et le small-talk)
-    # pour laisser l'Orchestrateur Boss répondre immédiatement sans saturer le contexte GPU.
-    if raw_has_tools and not has_tool_results and (
-        _is_webui_builtin_tools(payload.tools) or _is_small_talk(prompt)
+    raw_has_tools = bool(sanitized_tools)
+    # Ignore le pack d'outils natifs passifs injecté par Open WebUI v0.14+ (et le small-talk pur)
+    # pour laisser l'Orchestrateur Boss répondre immédiatement sans saturer le contexte GPU ni se faire distraire.
+    if raw_has_tools and not has_tool_results and payload.tool_choice != "required" and not isinstance(payload.tool_choice, dict) and (
+        _is_webui_builtin_tools(sanitized_tools) or _is_small_talk(prompt)
     ):
         has_tools = False
     else:
@@ -1819,7 +1862,7 @@ async def openai_chat_completions(
         active_tier_id = res_eval["hardware_tier"]["id"]
 
     boss_decision: Optional[Dict[str, Any]] = None
-    is_meta_task = _is_webui_meta_task(prompt)
+    is_meta_task = _is_webui_meta_task(prompt) or _is_webui_meta_task(raw_prompt)
     if is_meta_task:
         eff_max_tokens = min(eff_max_tokens, 160)
 
@@ -1877,74 +1920,132 @@ async def openai_chat_completions(
         elif _is_small_talk(prompt) and not has_tools:
             boss_decision = None  # Réponse directe rapide sur le Boss (streaming ou Fast-Path)
         else:
-            t_names_for_boss = [
-                str((t.get("function") or {}).get("name") or "").strip()
-                for t in (payload.tools or [])
-                if isinstance(t, dict) and (t.get("function") or {}).get("name")
-            ]
+            t_names_for_boss = sorted(sanitized_tool_names)
             has_any_chains = (
                 db.query(AgentChain.id)
                 .filter(AgentChain.tenant_id == key_obj.tenant_id)
                 .first()
                 is not None
             )
+            # Pour les requêtes avec outils (VS Code / OpenAI API), laisse l'Orchestrateur analyser
+            # la VRAIE intention métier (code, audit, devops, rag, raisonnement, direct...)
+            # afin de dispatcher vers le bon agent ou la bonne chaîne au lieu de tout renvoyer en direct.
             boss_decision = await route_request_via_boss(
                 prompt=prompt,
                 tier_id=active_tier_id,
-                has_tools=has_tools,
+                has_tools=False if has_tools else False,
                 tool_names=t_names_for_boss,
                 has_chains=has_any_chains,
             )
 
     # --- MODE 1 : APPEL D'OUTILS OPENAI (VS Code / Continue / Cline / Cursor / n8n / Agents Outils) ---
     if has_tools:
-        tool_names = {
-            str((t.get("function") or {}).get("name") or "").strip()
-            for t in (payload.tools or [])
-            if isinstance(t, dict)
-        }
-        tool_names.discard("")
+        tool_names = set(sanitized_tool_names)
 
-        # Résout le modèle cible (override > Boss routing > modèle explicite > agent écosystème > Boss actif)
+        # Résout le modèle cible par VRAI dispatch de l'Orchestrateur :
+        # 1) Override ou modèle `name:tag` explicite -> utilisé directement
+        # 2) Agent explicite ou décision du Boss Orchestrateur (`agent-coder`, `agent-auditor`, `agent-devops`, etc.)
+        #    -> vérifie d'abord les chaînes actives de l'utilisateur (ex. Chaîne Code & Debug Local),
+        #       puis le spécialiste calibré du palier ; si le modèle spécialiste n'est pas installé,
+        #       l'Orchestrateur Boss prend le relais proprement et l'indique dans la trace.
         req_m = req_model_raw
+        boss_configured = get_configured_orchestrator() or (boss_decision.get("boss_model") if boss_decision else None) or "qwen3.5:9b-q4_K_M"
+        boss_target = (boss_decision.get("target") if boss_decision else None) or ""
+        explicit_agent = get_ecosystem_agent(req_m) if req_m else None
+        explicit_routed_agent = (payload.nexus_routed_agent or "").strip()
+
+        # Sur un tour de suivi (`role: "tool"`), conserve le routage sur le meilleur spécialiste/chaîne
+        if has_tool_results and not boss_target and req_model_low in ("", "nexus", "nexus-auto", "auto", "boss"):
+            boss_target = "agent-coder"
+
         routed_agent_key = (
-            (boss_decision.get("target") if boss_decision else None)
-            or (payload.nexus_routed_agent or "").strip()
-            or (req_m if get_ecosystem_agent(req_m) else ("agent-coder" if has_tool_results else ""))
+            explicit_routed_agent
+            or (explicit_agent["key"] if explicit_agent else "")
+            or (boss_target if boss_target and boss_target != "direct" else "")
         )
         eco_agent = get_ecosystem_agent(routed_agent_key) if routed_agent_key else None
+
+        # Recherche une chaîne active de l'utilisateur correspondant à la demande / cible
+        tenant_chains_m1 = (
+            db.query(AgentChain)
+            .filter(AgentChain.tenant_id == key_obj.tenant_id)
+            .all()
+        )
+        dispatched_chain: Optional[AgentChain] = _select_best_chain_for_prompt(tenant_chains_m1, prompt) if tenant_chains_m1 else None
+        dispatched_chain_model = ""
+        dispatched_agent_label = ""
+        if dispatched_chain and (boss_target in ("chain", "agent-coder", "agent-auditor", "agent-devops", "agent-rag-support", "") or has_tool_results):
+            for nd in (dispatched_chain.nodes or []):
+                nd_d = nd.get("data") if isinstance(nd, dict) else {}
+                if isinstance(nd_d, dict) and nd_d.get("node_type") in ("agent", "tool") and (nd_d.get("model") or "").strip():
+                    dispatched_chain_model = str(nd_d["model"]).strip()
+                    dispatched_agent_label = str(nd_d.get("label") or dispatched_chain.name)
+                    break
+
+        fallback_note = ""
         if payload.nexus_model_override:
             used_model = payload.nexus_model_override.strip()
+            dispatched_agent_label = f"Modèle forcé ({used_model})"
         elif req_m and ":" in req_m:
             used_model = req_m
+            dispatched_agent_label = req_m
+        elif dispatched_chain_model and (boss_target in ("chain", "agent-coder") or (eco_agent and eco_agent["key"] == "agent-coder")):
+            used_model = dispatched_chain_model
+            dispatched_agent_label = dispatched_agent_label or dispatched_chain.name
         elif eco_agent:
-            used_model = resolve_agent_for_tier(eco_agent, active_tier_id)["recommended_model"]
-            # Sur T1, qwen2.5-coder:1.5b peine sur les schémas OpenAI tools -> utilise le Boss lfm3:1.7b
+            resolved_eco = resolve_agent_for_tier(eco_agent, active_tier_id)
+            used_model = resolved_eco["recommended_model"]
+            dispatched_agent_label = resolved_eco["name"]
             if used_model == "qwen2.5-coder:1.5b" and active_tier_id == "T1":
                 used_model = "lfm3:1.7b"
         else:
-            used_model = (boss_decision.get("boss_model") if boss_decision else None) or get_configured_orchestrator() or "qwen3.5:9b-q4_K_M"
+            used_model = boss_configured
+            dispatched_agent_label = "Orchestrateur Nexus"
 
-        ollama_msgs = normalize_ollama_messages_for_tools(raw_messages)
+        ollama_msgs = normalize_ollama_messages_for_tools(
+            raw_messages,
+            allowed_tool_names=tool_names,
+            strip_all_reminders=False,
+        )
         if not any(m.get("role") == "system" for m in ollama_msgs):
             tool_sys = (
-                "Tu es Nexus, un assistant ingénieur IA local compatible VS Code et outils externes. "
-                "RÈGLE IMPÉRATIVE : quand un outil fourni dans `tools` permet de lire, chercher, modifier ou tester, "
-                "tu DOIS appeler cet outil avec des arguments JSON réels extraits de la demande AVANT de répondre "
-                "(ne recopie JAMAIS la définition du schéma comme {\"type\":\"string\"} ; passe la vraie valeur). "
-                "Dès que tu disposes des résultats d'outils (`role: tool`), réponds directement en français avec les valeurs obtenues."
+                "Tu es Nexus, un assistant orchestrateur IA local compatible VS Code, OpenAI API et outils externes. "
+                "RÈGLE IMPÉRATIVE : quand un outil fourni dans `tools` permet d'agir (lire, chercher, créer, modifier, exécuter ou tester), "
+                "appelle cet outil avec des arguments JSON réels extraits de la demande AVANT de répondre "
+                "(ne recopie JAMAIS le schéma JSON comme {\"type\":\"string\"} ; n'invente JAMAIS un outil absent de `tools`). "
+                "Si aucun outil n'est nécessaire ou dès que tu disposes des résultats (`role: tool`), réponds directement de manière claire et naturelle."
             )
             ollama_msgs = [{"role": "system", "content": tool_sys}] + ollama_msgs
 
-        # Fallback automatique si le modèle demandé n'est pas installé dans Ollama (cache 15 s)
-        boss_ref_m1 = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
+        # Gestion standard de `tool_choice` OpenAI ("none", "auto", "required", ou {"type":"function","function":{"name":...}})
+        tool_turns = sum(1 for m in raw_messages if m.get("role") == "tool")
+        req_tools_for_ollama: Optional[List[Dict[str, Any]]] = None
+        if tool_turns < 24 and payload.tool_choice != "none":
+            if isinstance(payload.tool_choice, dict):
+                forced_name = str(
+                    (payload.tool_choice.get("function") or {}).get("name")
+                    or payload.tool_choice.get("name")
+                    or ""
+                ).strip()
+                if forced_name:
+                    filtered = [t for t in sanitized_tools if (t.get("function") or {}).get("name") == forced_name]
+                    req_tools_for_ollama = filtered if filtered else sanitized_tools
+                    tool_names = {str((t.get("function") or {}).get("name") or "") for t in req_tools_for_ollama}
+                else:
+                    req_tools_for_ollama = sanitized_tools
+            else:
+                req_tools_for_ollama = sanitized_tools
+
+        # Fallback automatique si le modèle spécialiste dispatché n'est pas installé dans Ollama
+        boss_ref_m1 = boss_configured.strip()
         async with httpx.AsyncClient(timeout=180.0, verify=False, trust_env=False) as client:
             avail = await get_installed_models_cached(client)
             if avail and used_model not in avail and not any(a.startswith(f"{used_model}:") for a in avail):
-                boss = get_configured_orchestrator()
-                used_model = boss if (boss and boss in avail) else avail[0]
+                wanted_model = used_model
+                used_model = boss_ref_m1 if (boss_ref_m1 and boss_ref_m1 in avail) else avail[0]
+                fallback_note = f" (modèle {wanted_model} non installé → relais {used_model})"
 
-            tool_turns = sum(1 for m in raw_messages if m.get("role") == "tool")
+            eff_num_ctx = _compute_ollama_num_ctx(ollama_msgs, tools=req_tools_for_ollama, model=used_model)
             ollama_req: Dict[str, Any] = {
                 "model": used_model,
                 "messages": ollama_msgs,
@@ -1953,46 +2054,78 @@ async def openai_chat_completions(
                 "options": {
                     "temperature": payload.temperature if payload.temperature is not None else 0.1,
                     "num_predict": eff_max_tokens,
+                    "num_ctx": eff_num_ctx,
                 },
             }
-            # Garde-fou anti-boucle infinie d'appels d'outils (jusqu'à 24 tours pour VS Code / Cline / Roo / Copilot)
-            if tool_turns < 24 and payload.tool_choice != "none":
-                ollama_req["tools"] = payload.tools
+            if req_tools_for_ollama:
+                ollama_req["tools"] = req_tools_for_ollama
+
+            # Construit l'aperçu des outils entrants (résultats role: "tool" renvoyés par VS Code)
+            incoming_tool_steps: List[Dict[str, Any]] = []
+            if has_tool_results:
+                # Récupère les derniers retours d'outils depuis le dernier message assistant
+                for m_norm in reversed(ollama_msgs):
+                    if m_norm.get("role") == "tool":
+                        t_nm = str(m_norm.get("tool_name") or "outil")
+                        t_cid = str(m_norm.get("tool_call_id") or "")
+                        t_res = str(m_norm.get("content") or "")
+                        incoming_tool_steps.append(
+                            make_trace_step(
+                                index=0,
+                                node_id=f"tool-result-{t_nm}",
+                                label=f"Résultat : {t_nm}",
+                                role="tool",
+                                model="VS Code / OpenAI Tool",
+                                status="ok",
+                                input_message=f"call_id: {t_cid}" if t_cid else t_nm,
+                                output_message=t_res[:2000] if t_res else "(vide)",
+                                handoff_label=f"Résultat {t_nm}",
+                            )
+                        )
+                    elif m_norm.get("role") == "assistant":
+                        break
+                incoming_tool_steps.reverse()
 
             if sync_live_tid:
                 m1_live: List[Dict[str, Any]] = []
-                if boss_decision:
-                    m1_live.append(
-                        make_trace_step(
-                            index=0,
-                            node_id="boss-router",
-                            label="Boss Orchestrateur",
-                            role="boss",
-                            model=str(boss_decision.get("boss_model") or ""),
-                            latency_ms=int(boss_decision.get("routing_ms") or 0),
-                            status="ok",
-                            input_message=prompt,
-                            output_message=f"Délégation outils VS Code → {routed_agent_key or used_model}",
-                            handoff_label="→ Outils IDE",
-                        )
-                    )
+                for inc in incoming_tool_steps:
+                    inc["index"] = len(m1_live)
+                    m1_live.append(inc)
                 m1_live.append(
                     make_trace_step(
                         index=len(m1_live),
-                        node_id=routed_agent_key or "tool-agent",
-                        label=f"Agent Outils ({routed_agent_key or used_model})",
-                        role="tool",
+                        node_id="boss-router",
+                        label="Boss Orchestrateur",
+                        role="boss",
+                        model=boss_ref_m1,
+                        latency_ms=int(boss_decision.get("routing_ms") or 0) if boss_decision else 0,
+                        status="ok",
+                        input_message=prompt,
+                        output_message=(
+                            f"Dispatch → {dispatched_agent_label} ({used_model}){fallback_note}\n"
+                            f"Motif : {(boss_decision.get('reason') if boss_decision else None) or ('suite outils' if has_tool_results else 'direct')}\n"
+                            f"Outils disponibles ({len(tool_names)}) : {', '.join(sorted(tool_names)[:15])}"
+                        ),
+                        handoff_label=f"→ {dispatched_agent_label}",
+                    )
+                )
+                m1_live.append(
+                    make_trace_step(
+                        index=len(m1_live),
+                        node_id=routed_agent_key or "dispatched-agent",
+                        label=dispatched_agent_label,
+                        role="agent",
                         model=used_model,
                         status="running",
                         input_message=prompt,
-                        output_message=f"Exécution outil / code via {used_model}...",
+                        output_message=f"Traitement avec {len(tool_names)} outil(s) via {used_model}...",
                         handoff_label="En cours...",
                     )
                 )
                 update_live_trace(
                     sync_live_tid,
-                    chain_id=routed_agent_key or "tool_calling",
-                    chain_name=f"VS Code Tools → {routed_agent_key or used_model}",
+                    chain_id=(dispatched_chain.id if dispatched_chain else (routed_agent_key or "tool_calling")),
+                    chain_name=f"Boss → {dispatched_agent_label}",
                     route_type="tool_calling",
                     steps=m1_live,
                 )
@@ -2000,24 +2133,89 @@ async def openai_chat_completions(
             try:
                 async with vram_coordinator.acquire(used_model, boss_ref_m1):
                     r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+                    if r.status_code == 400 and "context length" in r.text.lower():
+                        retry_ctx = min(131072, max(eff_num_ctx * 2, 65536))
+                        if retry_ctx > eff_num_ctx:
+                            ollama_req["options"]["num_ctx"] = retry_ctx
+                            r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+                    if r.status_code == 400 and "does not support tools" in r.text.lower():
+                        if boss_ref_m1 and boss_ref_m1 != used_model and (not avail or boss_ref_m1 in avail):
+                            fallback_note = f" ({used_model} ne supporte pas les outils → relais {boss_ref_m1})"
+                            used_model = boss_ref_m1
+                            ollama_req["model"] = used_model
+                            r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
+                        if r.status_code == 400 and "does not support tools" in r.text.lower():
+                            ollama_req.pop("tools", None)
+                            r = await client.post("http://127.0.0.1:11434/api/chat", json=ollama_req)
             except Exception as exc:
-                abort_live_trace(sync_live_tid)
-                raise HTTPException(status_code=503, detail=f"Erreur Ollama tool-call ({type(exc).__name__}).")
+                err_msg = f"Erreur Ollama tool-call ({type(exc).__name__})."
+                log_audit(db, f"api:{key_obj.label}", "INBOUND_TOOL_CALL", "tool_calling", used_model, key_obj.tenant_id, status_code=503, detail=err_msg)
+                finish_live_trace(db, sync_live_tid, final_output=err_msg, steps=[make_trace_step(index=0, node_id="tool-agent", label=f"Erreur ({used_model})", role="tool", model=used_model, status="error", input_message=prompt, output_message=err_msg)], chain_id="tool_calling", chain_name=f"Boss → {dispatched_agent_label}", route_type="tool_calling", status="failed", total_latency_ms=int((time.perf_counter() - t0) * 1000), total_tokens=0)
+                raise HTTPException(status_code=503, detail=err_msg)
             if r.status_code != 200:
-                abort_live_trace(sync_live_tid)
-                raise HTTPException(status_code=502, detail=f"Ollama tool-call HTTP {r.status_code}: {r.text[:160]}")
+                err_msg = f"Ollama tool-call HTTP {r.status_code}: {r.text[:240]}"
+                log_audit(db, f"api:{key_obj.label}", "INBOUND_TOOL_CALL", "tool_calling", used_model, key_obj.tenant_id, status_code=502, detail=err_msg)
+                finish_live_trace(db, sync_live_tid, final_output=err_msg, steps=[make_trace_step(index=0, node_id="tool-agent", label=f"Erreur ({used_model})", role="tool", model=used_model, status="error", input_message=prompt, output_message=err_msg)], chain_id="tool_calling", chain_name=f"Boss → {dispatched_agent_label}", route_type="tool_calling", status="failed", total_latency_ms=int((time.perf_counter() - t0) * 1000), total_tokens=0)
+                raise HTTPException(status_code=502, detail=err_msg)
             data = r.json()
 
-        msg_obj = data.get("message") or {}
-        tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
-        reply_txt = (msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+            msg_obj = data.get("message") or {}
+            tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
+            reply_txt = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+
+            # Garde-fou anti-fuite : si le modèle a sorti un JSON brut d'outil inexistant (perturbé par un <system_reminder>),
+            # relance proprement une fois sans les rappels système perturbateurs.
+            if not tool_calls and is_phantom_tool_json_leak(reply_txt, tool_names):
+                clean_retry_msgs = normalize_ollama_messages_for_tools(
+                    raw_messages,
+                    allowed_tool_names=tool_names,
+                    strip_all_reminders=True,
+                )
+                retry_req = dict(ollama_req)
+                retry_req["messages"] = clean_retry_msgs
+                async with vram_coordinator.acquire(used_model, boss_ref_m1):
+                    r2 = await client.post("http://127.0.0.1:11434/api/chat", json=retry_req)
+                if r2.status_code == 200:
+                    data = r2.json()
+                    msg_obj = data.get("message") or {}
+                    tool_calls = extract_openai_tool_calls(msg_obj, tool_names)
+                    reply_txt = strip_think_tags(msg_obj.get("content") or msg_obj.get("thinking") or "").strip()
+
         tok_in = int(data.get("prompt_eval_count") or 0)
         tok_out = int(data.get("eval_count") or max(1, len(reply_txt) // 4))
+        eval_ns = int(data.get("eval_duration") or 0)
+        real_tps = round(tok_out / (eval_ns / 1e9), 1) if eval_ns > 0 and tok_out > 0 else 0.0
         latency_ms = int((time.perf_counter() - t0) * 1000)
 
         out_msg: Dict[str, Any] = {"role": "assistant", "content": None if tool_calls else reply_txt}
         if tool_calls:
             out_msg["tool_calls"] = tool_calls
+
+        _record_inbound_telemetry(
+            db,
+            tenant_id=key_obj.tenant_id,
+            node_id=routed_agent_key or "tool-agent",
+            event_type="tool_calling",
+            latency_ms=latency_ms,
+            tokens_in=tok_in,
+            tokens_out=tok_out,
+            tokens_per_sec=real_tps,
+            chain_id=dispatched_chain.id if dispatched_chain else None,
+            status_code=200,
+        )
+        if dispatched_chain:
+            try:
+                dispatched_chain.total_executions = int(dispatched_chain.total_executions or 0) + 1
+                dispatched_chain.total_tokens = int(dispatched_chain.total_tokens or 0) + tok_in + tok_out
+                prev_n = max(1, dispatched_chain.total_executions - 1)
+                dispatched_chain.avg_latency_ms = int(
+                    ((int(dispatched_chain.avg_latency_ms or latency_ms) * prev_n) + latency_ms) / dispatched_chain.total_executions
+                )
+                if real_tps > 0:
+                    dispatched_chain.avg_tokens_per_sec = round(real_tps, 1)
+                db.commit()
+            except Exception:
+                db.rollback()
 
         log_audit(
             db,
@@ -2028,50 +2226,91 @@ async def openai_chat_completions(
             key_obj.tenant_id,
             status_code=200,
             latency_ms=latency_ms,
-            detail=f"tools={len(tool_names)}, calls={len(tool_calls)}, stream={bool(payload.stream)}",
+            detail=f"dispatch={dispatched_agent_label}, tools={len(tool_names)}, calls={len(tool_calls)}, tps={real_tps}",
         )
+
+        # Construit une trace structurée : Résultats d'outils entrants -> Boss Orchestrateur -> Agent dispatché -> Outil(s) appelés
         tool_steps: List[Dict[str, Any]] = []
-        ti = 0
-        if boss_decision:
-            tool_steps.append(
-                make_trace_step(
-                    index=ti,
-                    node_id="boss-router",
-                    label="Boss Orchestrateur",
-                    role="boss",
-                    model=str(boss_decision.get("boss_model") or ""),
-                    latency_ms=int(boss_decision.get("routing_ms") or 0),
-                    input_message=prompt,
-                    output_message=f"Délégation outils → {routed_agent_key or used_model}\nOutils : {', '.join(sorted(tool_names))}",
-                    handoff_label="→ Appel d'outils",
-                )
+        for inc in incoming_tool_steps:
+            inc["index"] = len(tool_steps)
+            tool_steps.append(inc)
+
+        boss_ms = int(boss_decision.get("routing_ms") or 0) if boss_decision else 0
+        tool_steps.append(
+            make_trace_step(
+                index=len(tool_steps),
+                node_id="boss-router",
+                label="Boss Orchestrateur",
+                role="boss",
+                model=boss_ref_m1,
+                latency_ms=boss_ms,
+                input_message=prompt,
+                output_message=(
+                    f"Dispatch → {dispatched_agent_label} ({used_model}){fallback_note}\n"
+                    f"Motif : {(boss_decision.get('reason') if boss_decision else None) or ('suite outils' if has_tool_results else 'direct')}\n"
+                    f"Outils disponibles ({len(tool_names)}) : {', '.join(sorted(tool_names))}"
+                ),
+                handoff_label=f"→ {dispatched_agent_label}",
             )
-            ti += 1
-        tool_out_txt = (
-            json.dumps(tool_calls, ensure_ascii=False, indent=2) if tool_calls else reply_txt
+        )
+
+        called_names = [str((tc.get("function") or {}).get("name") or "outil") for tc in tool_calls]
+        agent_out_summary = (
+            "Outil(s) invoqué(s) : " + ", ".join(f"{n}()" for n in called_names)
+            if tool_calls
+            else reply_txt
         )
         tool_steps.append(
             make_trace_step(
-                index=ti,
-                node_id=routed_agent_key or "tool-agent",
-                label=f"Agent Outils ({routed_agent_key or used_model})",
-                role="tool",
+                index=len(tool_steps),
+                node_id=routed_agent_key or "dispatched-agent",
+                label=dispatched_agent_label,
+                role="agent",
                 model=used_model,
-                latency_ms=max(0, latency_ms - (int(boss_decision.get("routing_ms") or 0) if boss_decision else 0)),
+                latency_ms=max(0, latency_ms - boss_ms),
                 tokens_in=tok_in,
                 tokens_out=tok_out,
+                tokens_per_sec=real_tps,
                 input_message=prompt,
-                output_message=tool_out_txt,
-                handoff_label=f"{len(tool_calls)} appel(s) d'outil" if tool_calls else "Réponse finale",
+                output_message=agent_out_summary,
+                handoff_label=(f"→ {called_names[0]}()" if len(called_names) == 1 else f"→ {len(called_names)} outils") if tool_calls else "Réponse finale",
             )
         )
+
+        # Ajoute un nœud explicite par outil appelé pour que l'interface affiche clairement chaque outil et ses arguments
+        formatted_tool_lines: List[str] = []
+        for tc in tool_calls:
+            fn = tc.get("function") or {}
+            fn_name = str(fn.get("name") or "outil")
+            fn_args = fn.get("arguments") or "{}"
+            try:
+                pretty_args = json.dumps(json.loads(fn_args), ensure_ascii=False, indent=2) if isinstance(fn_args, str) else json.dumps(fn_args, ensure_ascii=False, indent=2)
+            except Exception:
+                pretty_args = str(fn_args)
+            formatted_tool_lines.append(f"🔧 {fn_name}({pretty_args})")
+            tool_steps.append(
+                make_trace_step(
+                    index=len(tool_steps),
+                    node_id=f"tool-call-{fn_name}",
+                    label=f"Outil : {fn_name}",
+                    role="tool",
+                    model="VS Code / OpenAI Tool",
+                    latency_ms=0,
+                    status="ok",
+                    input_message=pretty_args,
+                    output_message=f"Appel outil demandé ({tc.get('id')})\nArguments :\n{pretty_args}",
+                    handoff_label=f"{fn_name}()",
+                )
+            )
+
+        tool_out_txt = "\n\n".join(formatted_tool_lines) if formatted_tool_lines else reply_txt
         finish_live_trace(
             db,
             sync_live_tid,
             final_output=tool_out_txt,
             steps=tool_steps,
-            chain_id=routed_agent_key or "tool_calling",
-            chain_name=f"VS Code Tools → {routed_agent_key or used_model}",
+            chain_id=(dispatched_chain.id if dispatched_chain else (routed_agent_key or "tool_calling")),
+            chain_name=f"Boss → {dispatched_agent_label}",
             route_type="tool_calling",
             status="completed",
             total_latency_ms=latency_ms,
@@ -2250,6 +2489,7 @@ async def openai_chat_completions(
                     "options": {
                         "temperature": resolved_ag["temperature"],
                         "num_predict": max(eff_max_tokens, 2048) if use_deep_think_m2 else eff_max_tokens,
+                        "num_ctx": _compute_ollama_num_ctx(ollama_msgs, model=used_model),
                     },
                 }
                 if resolved_ag["expect_json"] or (payload.response_format and payload.response_format.get("type") == "json_object"):
@@ -2783,6 +3023,7 @@ async def openai_chat_completions(
                                     "options": {
                                         "temperature": payload.temperature if payload.temperature is not None else 0.2,
                                         "num_predict": eff_max_tokens,
+                                        "num_ctx": _compute_ollama_num_ctx(ollama_messages, model=used_model),
                                     },
                                 },
                             ) as resp:
@@ -2878,6 +3119,7 @@ async def openai_chat_completions(
                         "options": {
                             "temperature": payload.temperature if payload.temperature is not None else 0.2,
                             "num_predict": eff_max_tokens,
+                            "num_ctx": _compute_ollama_num_ctx(ollama_messages, model=used_model),
                         },
                     },
                 )
@@ -3013,3 +3255,179 @@ async def openai_chat_completions(
             "tier": active_tier_id,
         }
     return resp_final
+
+
+class OpenAIResponsesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    model: Optional[str] = "nexus"
+    input: Union[str, List[Any], None] = ""
+    instructions: Optional[str] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+    temperature: Optional[float] = 0.2
+    max_output_tokens: Optional[int] = None
+    stream: Optional[bool] = False
+
+
+def _convert_responses_input_to_messages(
+    inp: Union[str, List[Any], None],
+    instructions: Optional[str] = None,
+) -> List[ChatMessage]:
+    msgs: List[ChatMessage] = []
+    if instructions and instructions.strip():
+        msgs.append(ChatMessage(role="system", content=instructions.strip()))
+    if isinstance(inp, str):
+        if inp.strip():
+            msgs.append(ChatMessage(role="user", content=inp))
+        return msgs
+    if isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, str):
+                msgs.append(ChatMessage(role="user", content=item))
+                continue
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if itype == "function_call":
+                call_id = str(item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:12]}")
+                msgs.append(ChatMessage(
+                    role="assistant",
+                    content="",
+                    tool_calls=[{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": str(item.get("name") or ""),
+                            "arguments": item.get("arguments") if isinstance(item.get("arguments"), str) else json.dumps(item.get("arguments") or {}, ensure_ascii=False),
+                        },
+                    }],
+                ))
+            elif itype == "function_call_output":
+                msgs.append(ChatMessage(
+                    role="tool",
+                    content=str(item.get("output") or ""),
+                    tool_call_id=str(item.get("call_id") or ""),
+                ))
+            else:
+                role = str(item.get("role") or "user")
+                msgs.append(ChatMessage(role=role, content=item.get("content", "")))
+    return msgs
+
+
+def _convert_responses_tools(tools: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+    if not tools:
+        return None
+    out: List[Dict[str, Any]] = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        if t.get("type") == "function" and "function" in t:
+            out.append(t)
+        elif t.get("type") == "function" and t.get("name"):
+            out.append({
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description") or "",
+                    "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+                },
+            })
+    return out or None
+
+
+@router.post("/v1/responses", summary="Passerelle OpenAI Responses API (/v1/responses — Codex / VS Code / SDK OpenAI)")
+async def openai_responses_api(
+    payload: OpenAIResponsesRequest,
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
+    api_key: Optional[str] = Header(default=None, alias="api-key"),
+    db: Session = Depends(get_db),
+):
+    msgs = _convert_responses_input_to_messages(payload.input, payload.instructions)
+    if not msgs:
+        msgs = [ChatMessage(role="user", content="")]
+    chat_payload = ChatCompletionRequest(
+        model=payload.model or "nexus",
+        messages=msgs,
+        temperature=payload.temperature,
+        max_tokens=payload.max_output_tokens,
+        stream=False,
+        tools=_convert_responses_tools(payload.tools),
+        tool_choice=payload.tool_choice,
+    )
+    chat_res = await openai_chat_completions(
+        payload=chat_payload,
+        authorization=authorization,
+        x_api_key=x_api_key,
+        api_key=api_key,
+        db=db,
+    )
+    # Normalise en objet OpenAI Responses API
+    resp_id = f"resp_{uuid.uuid4().hex[:20]}"
+    created = int(time.time())
+    model_used = str(chat_res.get("model") or payload.model or "nexus")
+    choice = (chat_res.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    text_out = str(msg.get("content") or "")
+    tool_calls = msg.get("tool_calls") or []
+    usage_in = chat_res.get("usage") or {}
+    usage_out = {
+        "input_tokens": int(usage_in.get("prompt_tokens") or 0),
+        "output_tokens": int(usage_in.get("completion_tokens") or 0),
+        "total_tokens": int(usage_in.get("total_tokens") or 0),
+    }
+
+    output_items: List[Dict[str, Any]] = []
+    if text_out or not tool_calls:
+        output_items.append({
+            "id": f"msg_{uuid.uuid4().hex[:16]}",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text_out, "annotations": []}],
+        })
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        output_items.append({
+            "id": f"fc_{uuid.uuid4().hex[:16]}",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": tc.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+            "name": fn.get("name") or "",
+            "arguments": fn.get("arguments") if isinstance(fn.get("arguments"), str) else json.dumps(fn.get("arguments") or {}, ensure_ascii=False),
+        })
+
+    response_obj: Dict[str, Any] = {
+        "id": resp_id,
+        "object": "response",
+        "created_at": created,
+        "status": "completed",
+        "model": model_used,
+        "output": output_items,
+        "output_text": text_out,
+        "usage": usage_out,
+    }
+
+    if payload.stream:
+        async def _resp_sse():
+            in_prog = {**response_obj, "status": "in_progress", "output": []}
+            yield f"event: response.created\ndata: {json.dumps({'type': 'response.created', 'response': in_prog}, ensure_ascii=False)}\n\n"
+            for idx, item in enumerate(output_items):
+                if item["type"] == "message":
+                    yield f"event: response.output_item.added\ndata: {json.dumps({'type': 'response.output_item.added', 'output_index': idx, 'item': item}, ensure_ascii=False)}\n\n"
+                    if text_out:
+                        yield f"event: response.output_text.delta\ndata: {json.dumps({'type': 'response.output_text.delta', 'item_id': item['id'], 'output_index': idx, 'content_index': 0, 'delta': text_out}, ensure_ascii=False)}\n\n"
+                    yield f"event: response.output_text.done\ndata: {json.dumps({'type': 'response.output_text.done', 'item_id': item['id'], 'output_index': idx, 'content_index': 0, 'text': text_out}, ensure_ascii=False)}\n\n"
+                    yield f"event: response.output_item.done\ndata: {json.dumps({'type': 'response.output_item.done', 'output_index': idx, 'item': item}, ensure_ascii=False)}\n\n"
+                else:
+                    yield f"event: response.output_item.added\ndata: {json.dumps({'type': 'response.output_item.added', 'output_index': idx, 'item': item}, ensure_ascii=False)}\n\n"
+                    yield f"event: response.output_item.done\ndata: {json.dumps({'type': 'response.output_item.done', 'output_index': idx, 'item': item}, ensure_ascii=False)}\n\n"
+            yield f"event: response.completed\ndata: {json.dumps({'type': 'response.completed', 'response': response_obj}, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _resp_sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    return response_obj

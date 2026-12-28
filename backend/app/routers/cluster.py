@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import get_db
-from app.models import AgentChain, Connector, TelemetryEvent, User
+from app.models import AgentChain, Connector, PromptTrace, TelemetryEvent, User
 from app.security import get_current_user, log_audit
 from app.services.resource_manager import (
     build_onboarding_plan,
@@ -185,18 +185,50 @@ async def cluster_status(
         limit_power = None
         cluster_label = f"{vram_total_gb:.0f} Go RAM"
 
-    # Stats de débit & tâches depuis TelemetryEvent / AgentChain du tenant
+    # Stats de débit & tâches depuis TelemetryEvent + PromptTrace + AgentChain du tenant
     t_query = db.query(TelemetryEvent)
     c_query = db.query(AgentChain)
+    p_query = db.query(PromptTrace)
     if user.role != "admin_plateforme" and user.tenant_id:
         t_query = t_query.filter(TelemetryEvent.tenant_id == user.tenant_id)
         c_query = c_query.filter(AgentChain.tenant_id == user.tenant_id)
+        p_query = p_query.filter(PromptTrace.tenant_id == user.tenant_id)
 
     recent_events = t_query.order_by(TelemetryEvent.timestamp.desc()).limit(40).all()
+    recent_traces = p_query.order_by(PromptTrace.created_at.desc()).limit(60).all()
+    total_traces_count = p_query.count()
+
+    per_model_stats: Dict[str, Dict[str, Any]] = {}
+    trace_tps_vals: List[float] = []
+    for tr in recent_traces:
+        tr_steps = tr.steps if isinstance(tr.steps, list) else []
+        for st in tr_steps:
+            if not isinstance(st, dict):
+                continue
+            mdl_name = str(st.get("model") or "").strip()
+            if not mdl_name or mdl_name.lower() in ("vs code / openai tool", "modèle interne", "nexus"):
+                continue
+            bucket = per_model_stats.setdefault(mdl_name, {"tasks": 0, "tps": [], "lat": []})
+            bucket["tasks"] += 1
+            st_lat = int(st.get("latency_ms") or 0)
+            st_tps = float(st.get("tokens_per_sec") or 0.0)
+            st_out = int(st.get("tokens_out") or 0)
+            if st_tps <= 0.0 and st_out >= 6 and st_lat >= 100:
+                st_tps = round(st_out / (st_lat / 1000.0), 1)
+            if st_tps > 0.0:
+                bucket["tps"].append(st_tps)
+                trace_tps_vals.append(st_tps)
+            if st_lat > 0:
+                bucket["lat"].append(st_lat)
+
     tps_vals = [e.tokens_per_sec for e in recent_events if e.tokens_per_sec and e.tokens_per_sec > 0]
+    if not tps_vals:
+        tps_vals = trace_tps_vals
+    elif trace_tps_vals:
+        tps_vals = tps_vals[:20] + trace_tps_vals[:20]
     global_tps = round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else 0.0
     tenant_chains = c_query.all()
-    total_tasks = sum(c.total_executions for c in tenant_chains)
+    total_tasks = max(sum(c.total_executions for c in tenant_chains), total_traces_count)
 
     # Les chaînes d'agents définissent la fiche de poste des modèles
     assigned_models: set[str] = set()
@@ -209,7 +241,17 @@ async def cluster_status(
                     assigned_models.add(mdl)
 
     installed_names = {m.get("name") for m in installed_raw if m.get("name")}
-    missing_models = sorted(m for m in assigned_models if m not in installed_names)
+
+    def _is_model_present(model_name: str) -> bool:
+        if model_name in installed_names:
+            return True
+        if ":" not in model_name and f"{model_name}:latest" in installed_names:
+            return True
+        if model_name.endswith(":latest") and model_name[:-7] in installed_names:
+            return True
+        return False
+
+    missing_models = sorted(m for m in assigned_models if not _is_model_present(m))
 
     # Le Chef est l'Orchestrateur configuré (ou None en clean_start)
     chef_name: Optional[str] = _resolve_chef_model_name(installed_raw)
@@ -227,7 +269,8 @@ async def cluster_status(
         run_info = running_map.get(name)
         is_chef = name == chef_name
         is_loaded = run_info is not None
-        is_assigned = is_chef or (name in assigned_models) or is_loaded
+        base_no_latest = name[:-7] if name.endswith(":latest") else name
+        is_assigned = is_chef or (name in assigned_models) or (base_no_latest in assigned_models) or is_loaded
         # Tout modèle réellement chargé en VRAM (y compris les spécialistes appelés par le Boss via /v1)
         # apparaît en direct dans l'Atelier, ainsi que le Boss configuré.
         is_active = is_chef or is_loaded
@@ -242,6 +285,19 @@ async def cluster_status(
             gpu_lbl = "Relais VRAM (en veille)"
         else:
             gpu_lbl = "En veille (disque)"
+
+        m_stat = per_model_stats.get(name) or per_model_stats.get(base_no_latest)
+        m_tps_val = (
+            round(sum(m_stat["tps"]) / len(m_stat["tps"]), 1)
+            if (m_stat and m_stat["tps"])
+            else (global_tps if (is_loaded and global_tps > 0) else 0.0)
+        )
+        m_lat_val = (
+            int(sum(m_stat["lat"]) / len(m_stat["lat"]))
+            if (m_stat and m_stat["lat"])
+            else (recent_events[0].ttft_ms if (is_loaded and recent_events) else 0)
+        )
+        m_tasks_val = m_stat["tasks"] if m_stat else (total_tasks if is_chef else 0)
 
         models_out.append({
             "id": name,
@@ -258,9 +314,9 @@ async def cluster_status(
             "runner": (run_info.get("runner") if run_info else details.get("runner")) or "ollama",
             "gpu_label": gpu_lbl,
             "capabilities": caps,
-            "tps": f"{global_tps:.1f} tok/s" if (is_loaded and global_tps > 0) else ("Prêt" if is_active else "—"),
-            "latency": f"TTFT ~{recent_events[0].ttft_ms} ms" if (is_loaded and recent_events) else "—",
-            "tasks": total_tasks if is_chef else 0,
+            "tps": f"{m_tps_val:.1f} tok/s" if m_tps_val > 0 else ("Prêt" if is_active else "—"),
+            "latency": f"~{m_lat_val} ms" if m_lat_val > 0 else "—",
+            "tasks": m_tasks_val,
             "desc": meta["desc"],
             "avatar": meta["avatar"],
         })
