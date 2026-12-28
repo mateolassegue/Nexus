@@ -70,9 +70,11 @@ SPELLING_CORRECTION_SYSTEM_PROMPT = (
     "1. Ne réponds JAMAIS à la demande et ne rajoute AUCUN commentaire.\n"
     "2. Choisis toujours l'homophone cohérent avec le sens technique/métier de la phrase "
     "(ex. « li le fichié » → « lis le fichier », jamais « lie » ; « fait moi » → « fais-moi »).\n"
-    "3. Si le texte est déjà correct, recopie-le à l'identique sans rien reformuler.\n"
-    "4. Garde strictement inchangés la langue, le sens, les noms propres/produits et TOUS les marqueurs __NX_KEEP_0__, __NX_KEEP_1__, etc.\n"
-    "5. Retourne UNIQUEMENT le texte corrigé, sans guillemets."
+    "3. Si un seul mot est cassé en deux par une faute de frappe (ex. « lamnce emtnd » → « lancement », "
+    "« tele chargment » → « téléchargement »), recolle-le en ce seul mot sans jamais inventer un adjectif ou un mot supplémentaire.\n"
+    "4. Si le texte est déjà correct, recopie-le à l'identique sans rien reformuler.\n"
+    "5. Garde strictement inchangés la langue, le sens, les noms propres/produits et TOUS les marqueurs __NX_KEEP_0__, __NX_KEEP_1__, etc.\n"
+    "6. Retourne UNIQUEMENT le texte corrigé, sans guillemets."
 )
 
 _PROTECT_LITERAL_RE = re.compile(

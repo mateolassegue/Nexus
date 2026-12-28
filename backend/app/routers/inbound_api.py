@@ -92,14 +92,29 @@ def _compute_ollama_num_ctx(
     est_tokens = (raw_chars // 3) + 2048
     low_m = (model or "").lower()
     is_heavy = any(tag in low_m for tag in (":24b", ":27b", ":30b", ":32b", ":70b"))
-    base_ctx = 8192 if is_heavy else 32768
-    max_ctx = 32768 if is_heavy else 65536
+    if not is_heavy:
+        # Paliers stables 32K -> 64K pour éviter qu'Ollama ne réalloue et ne recalcule
+        # tout le cache KV à chaque palier intermédiaire (40K, 48K, 56K) en conversation longue.
+        return 32768 if est_tokens <= 28672 else 65536
+    base_ctx = 8192
+    max_ctx = 32768
     if est_tokens <= base_ctx:
         return base_ctx
-    # Arrondi au palier 4k (modèles lourds) ou 8k supérieur dans la limite du modèle
-    step = 4096 if is_heavy else 8192
-    needed = ((est_tokens + step - 1) // step) * step
+    needed = ((est_tokens + 4095) // 4096) * 4096
     return min(max_ctx, max(base_ctx, needed))
+
+
+_SYS_NOTIF_RE = re.compile(r"^\s*<system_notification>\s*([\s\S]*?)\s*</system_notification>\s*$", re.IGNORECASE)
+
+
+def _format_trace_prompt_display(prompt: str) -> str:
+    """Formate proprement les notifications techniques IDE (ex. <system_notification>) dans les traces UI."""
+    raw = (prompt or "").strip()
+    m = _SYS_NOTIF_RE.match(raw)
+    if m:
+        inner = re.sub(r"\s+", " ", m.group(1)).strip()
+        return f"🔔 Notification IDE : {inner}" if inner else "🔔 Notification IDE"
+    return raw
 
 
 def _replace_last_user_message_text(msgs: List[Dict[str, Any]], corrected_text: str) -> List[Dict[str, Any]]:
@@ -2015,7 +2030,7 @@ async def openai_chat_completions(
             tenant_id=key_obj.tenant_id,
             actor_email=f"api:{key_obj.label}",
             source="inbound_api",
-            prompt_text=prompt,
+            prompt_text=_format_trace_prompt_display(prompt),
             chain_name="Orchestrateur Nexus (en cours…)",
             route_type="boss_direct",
             tier_id=active_tier_id,
@@ -2209,6 +2224,7 @@ async def openai_chat_completions(
                 wanted_model = used_model
                 used_model = boss_ref_m1 if (boss_ref_m1 and boss_ref_m1 in avail) else avail[0]
                 fallback_note = f" (modèle {wanted_model} non installé → relais Orchestrateur {used_model})"
+                dispatched_chain = None
                 dispatched_node_id = "boss-orchestrator"
                 dispatched_agent_label = "Orchestrateur"
                 dispatched_step_role = "boss"
@@ -2224,6 +2240,7 @@ async def openai_chat_completions(
                 wanted_model = used_model
                 used_model = boss_ref_m1
                 fallback_note = f" (contexte {eff_num_ctx} tok > VRAM GPU pour {wanted_model} → relais rapide 100 % GPU {used_model})"
+                dispatched_chain = None
                 dispatched_node_id = "boss-orchestrator"
                 dispatched_agent_label = "Orchestrateur"
                 dispatched_step_role = "boss"
@@ -2315,7 +2332,7 @@ async def openai_chat_completions(
             )
 
         async def _execute_m1_ollama_call(target_db: Session) -> Dict[str, Any]:
-            nonlocal used_model, dispatched_node_id, dispatched_agent_label, dispatched_step_role, fallback_note
+            nonlocal used_model, dispatched_chain, dispatched_node_id, dispatched_agent_label, dispatched_step_role, fallback_note
             async with httpx.AsyncClient(timeout=180.0, verify=False, trust_env=False) as client:
                 try:
                     async with vram_coordinator.acquire(used_model, boss_ref_m1):
@@ -2333,6 +2350,7 @@ async def openai_chat_completions(
                             ):
                                 fallback_note = f" (contexte réel > {eff_num_ctx} tok → relais 100 % GPU {boss_ref_m1})"
                                 used_model = boss_ref_m1
+                                dispatched_chain = None
                                 dispatched_node_id = "boss-orchestrator"
                                 dispatched_agent_label = "Orchestrateur"
                                 dispatched_step_role = "boss"
@@ -2345,6 +2363,7 @@ async def openai_chat_completions(
                             if boss_ref_m1 and boss_ref_m1 != used_model and (not avail or boss_ref_m1 in avail):
                                 fallback_note = f" ({dispatched_agent_label}/{used_model} sans outils natifs → relais Orchestrateur {boss_ref_m1})"
                                 used_model = boss_ref_m1
+                                dispatched_chain = None
                                 dispatched_node_id = "boss-orchestrator"
                                 dispatched_agent_label = "Orchestrateur"
                                 dispatched_step_role = "boss"

@@ -1452,9 +1452,18 @@ def test_orchestrator_spelling_protection_for_code_paths_and_urls():
     assert model_fits_vram_with_context("qwen2.5-coder:32b", 8192, vram_total_gb=22.5) is True
     assert model_fits_vram_with_context("qwen2.5-coder:32b", 16384, vram_total_gb=22.5) is False
     assert model_fits_vram_with_context("qwen2.5-coder:32b", 32768, vram_total_gb=22.5) is False
+    assert model_fits_vram_with_context("qwen2.5-coder:14b", 65536, vram_total_gb=22.5) is True
     assert model_fits_vram_with_context("deepseek-r1:14b", 32768, vram_total_gb=22.5) is True
     assert model_fits_vram_with_context("qwen3.5:9b-q4_K_M", 32768, vram_total_gb=22.5) is True
     assert model_fits_vram_with_context("qwen2.5-coder:32b", 32768, vram_total_gb=48.0) is True
+
+    # Paliers num_ctx stables (32K -> 64K sans réallocation KV intermédiaire pour <= 14B) + formatage notifications IDE
+    from app.routers.inbound_api import _compute_ollama_num_ctx, _format_trace_prompt_display
+
+    assert _compute_ollama_num_ctx([{"role": "user", "content": "a" * 30000}], model="qwen2.5-coder:14b") == 32768
+    assert _compute_ollama_num_ctx([{"role": "user", "content": "a" * 95000}], model="qwen2.5-coder:14b") == 65536
+    assert _compute_ollama_num_ctx([{"role": "user", "content": "hello"}], model="qwen2.5-coder:32b") == 8192
+    assert _format_trace_prompt_display("<system_notification>\nShell exited 1\n</system_notification>") == "🔔 Notification IDE : Shell exited 1"
 
 
 
