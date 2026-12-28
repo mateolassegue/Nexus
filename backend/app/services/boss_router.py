@@ -39,10 +39,13 @@ from app.services.skill_guardrails import _extract_first_json_object, strip_thin
 VALID_AGENT_KEYS = {a["key"] for a in ECOSYSTEM_AGENTS}
 VALID_TARGETS = VALID_AGENT_KEYS | {"chain", "direct"}
 
-# Prompt système compact (~40 % moins de tokens = préfill & routage ~2× plus rapides)
+# Prompt système compact : routage strict + correction orthographique avant transmission
 BOSS_ROUTING_SYSTEM_PROMPT = (
-    "Routeur Nexus. Réponds UNIQUEMENT par JSON strict : {\"target\":\"<id>\"}.\n"
-    "RÈGLES :\n"
+    "Routeur & correcteur Nexus. Réponds UNIQUEMENT par JSON strict : "
+    "{\"target\":\"<id>\",\"clean_prompt\":\"<demande corrigée sans fautes d'orthographe ni de frappe>\"}.\n"
+    "RÈGLES CORRECTION : corrige uniquement l'orthographe/grammaire/accents de la demande ; "
+    "ne réponds jamais à la demande ; préserve strictement intacts tous les marqueurs __NX_KEEP_...__, chemins de fichiers, identifiants et nombres.\n"
+    "RÈGLES ROUTAGE :\n"
     "1. `[Contexte IDE : outils disponibles = ...]` présent → \"agent-coder\".\n"
     "2. Texte contenant « multi-agents » ou « enchaîne » → \"chain\" (jamais sinon).\n"
     "3. Question sur documents internes/archives/procédures/fiches sans code à auditer → \"agent-rag-support\".\n"
@@ -62,6 +65,148 @@ BOSS_ROUTING_SYSTEM_PROMPT = (
     "- chain : workflow explicitement multi-étapes/multi-agents\n"
     "- direct : salutation, question personnelle (mémoire) ou culture générale simple"
 )
+
+SPELLING_CORRECTION_SYSTEM_PROMPT = (
+    "Tu es le correcteur orthographique strict de l'Orchestrateur Nexus. "
+    "Corrige UNIQUEMENT les fautes d'orthographe, de frappe, d'accents et de grammaire dans le texte fourni. "
+    "RÈGLES ABSOLUES : "
+    "1. Ne réponds JAMAIS à la question ou demande. "
+    "2. Garde exactement la même langue, le même sens et le même ton. "
+    "3. Ne modifie JAMAIS les marqueurs __NX_KEEP_0__, __NX_KEEP_1__, etc., ni les nombres, ni les noms techniques. "
+    "4. Retourne UNIQUEMENT le texte corrigé, sans guillemets, sans préface ni explication."
+)
+
+_PROTECT_LITERAL_RE = re.compile(
+    r"```[\s\S]*?```"
+    r"|`[^`\n]+`"
+    r"|https?://[^\s<>\"']+"
+    r"|(?<![A-Za-z0-9_])(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+"
+    r"|(?<![A-Za-z0-9_])[A-Za-z0-9_-]+\.(?:py|ts|tsx|js|jsx|json|yaml|yml|md|sh|ps1|sql|env|toml|css|html|cpp|c|h|rs|go|java)(?![A-Za-z0-9_])",
+)
+
+_SPELL_CACHE: "OrderedDict[str, Tuple[float, str]]" = OrderedDict()
+_SPELL_CACHE_TTL_S = 180.0
+_SPELL_CACHE_MAX = 96
+
+
+def protect_code_and_literals(text: str) -> Tuple[str, List[str]]:
+    """Remplace blocs de code, chemins, fichiers et URLs par des marqueurs protégés avant correction."""
+    slots: List[str] = []
+
+    def _repl(m: re.Match[str]) -> str:
+        idx = len(slots)
+        slots.append(m.group(0))
+        return f"__NX_KEEP_{idx}__"
+
+    return _PROTECT_LITERAL_RE.sub(_repl, text or ""), slots
+
+
+def restore_code_and_literals(text: str, slots: List[str]) -> str:
+    out = text or ""
+    for idx, val in enumerate(slots):
+        out = out.replace(f"__NX_KEEP_{idx}__", val)
+    return out
+
+
+def _is_valid_spelling_correction(original_masked: str, candidate_masked: str, slot_count: int) -> bool:
+    orig = (original_masked or "").strip()
+    cand = (candidate_masked or "").strip()
+    if not cand or not orig:
+        return False
+    # Vérifie que tous les marqueurs protégés (code, fichiers, URLs) sont strictement conservés
+    for i in range(slot_count):
+        if f"__NX_KEEP_{i}__" not in cand:
+            return False
+    # Rejette toute réponse trop courte ou verbeuse (ex. si le modèle a répondu à la demande)
+    ratio = len(cand) / max(1, len(orig))
+    if ratio < 0.55 or ratio > 1.65:
+        return False
+    low_cand = cand.lower()
+    if low_cand.startswith(("voici ", "bien sûr", "bonjour", "je suis ", "désolé", "sure,", "here is")):
+        if not orig.lower().startswith(low_cand[:6]):
+            return False
+    return True
+
+
+async def clean_prompt_spelling_via_boss(
+    prompt: str,
+    boss_model: Optional[str] = None,
+    ollama_root: str = "http://127.0.0.1:11434",
+) -> str:
+    """Corrige les fautes d'orthographe/frappe d'un prompt via le Boss chaud avant dispatch aux autres modèles.
+
+    Préserve intégralement les blocs de code, chemins de fichiers, identifiants et URLs.
+    """
+    raw = (prompt or "").strip()
+    if len(raw) < 6 or len(raw) > 1800:
+        return raw
+
+    masked, slots = protect_code_and_literals(raw)
+    # Si le prompt n'est presque que du code/chemins protégés, inutile d'appeler le LLM
+    prose_only = re.sub(r"__NX_KEEP_\d+__", "", masked).strip()
+    if len(prose_only) < 6:
+        return raw
+
+    ckey = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    now = time.monotonic()
+    cached = _SPELL_CACHE.get(ckey)
+    if cached and (now - cached[0]) < _SPELL_CACHE_TTL_S:
+        _SPELL_CACHE.move_to_end(ckey)
+        return cached[1]
+
+    mdl = (boss_model or get_configured_orchestrator() or "").strip()
+    if not mdl:
+        return raw
+
+    try:
+        async with httpx.AsyncClient(timeout=12.0, verify=False, trust_env=False) as client:
+            async with vram_coordinator.acquire(mdl, mdl, ollama_root=ollama_root):
+                r = await client.post(
+                    f"{ollama_root}/api/chat",
+                    json={
+                        "model": mdl,
+                        "stream": False,
+                        "think": False,
+                        "keep_alive": "15m",
+                        "messages": [
+                            {"role": "system", "content": SPELLING_CORRECTION_SYSTEM_PROMPT},
+                            {"role": "user", "content": masked},
+                        ],
+                        "options": {
+                            "temperature": 0.0,
+                            "num_predict": min(512, max(64, len(masked) // 2 + 48)),
+                            "num_ctx": 2048,
+                        },
+                    },
+                )
+            if r.status_code != 200:
+                return raw
+            msg = (r.json().get("message") or {})
+            cand = strip_think_tags(msg.get("content") or "").strip()
+            if cand.startswith('"') and cand.endswith('"') and len(cand) >= 2 and not raw.startswith('"'):
+                cand = cand[1:-1].strip()
+            if _is_valid_spelling_correction(masked, cand, len(slots)):
+                restored = restore_code_and_literals(cand, slots)
+                _SPELL_CACHE[ckey] = (time.monotonic(), restored)
+                if len(_SPELL_CACHE) > _SPELL_CACHE_MAX:
+                    _SPELL_CACHE.popitem(last=False)
+                return restored
+    except Exception:
+        pass
+    return raw
+
+
+async def correct_prompt_for_dispatch(
+    prompt: str,
+    boss_decision: Optional[Dict[str, Any]] = None,
+    boss_model: Optional[str] = None,
+    ollama_root: str = "http://127.0.0.1:11434",
+) -> str:
+    """Retourne le prompt corrigé (sans fautes d'orthographe) à transmettre aux agents/chaînes."""
+    if boss_decision and isinstance(boss_decision.get("clean_prompt"), str) and boss_decision["clean_prompt"].strip():
+        return boss_decision["clean_prompt"].strip()
+    mdl = boss_model or (boss_decision.get("boss_model") if boss_decision else None)
+    return await clean_prompt_spelling_via_boss(prompt, boss_model=mdl, ollama_root=ollama_root)
 
 SHORT_TARGET_ALIASES = {
     "coder": "agent-coder",
@@ -472,7 +617,8 @@ async def route_request_via_boss(
             installed = await get_installed_models_cached(client, ollama_root)
             boss_model = resolve_boss_model_for_tier(tier_id, installed)
 
-            user_msg = f"Demande :\n{prompt[:700]}"
+            masked_prompt, prompt_slots = protect_code_and_literals((prompt or "")[:700])
+            user_msg = f"Demande :\n{masked_prompt}"
             if has_tools:
                 tlist = ", ".join(tool_names or [])
                 user_msg += f"\n[Contexte IDE : outils disponibles = {tlist}]"
@@ -493,7 +639,7 @@ async def route_request_via_boss(
                         ],
                         "options": {
                             "temperature": 0.0,
-                            "num_predict": 20,
+                            "num_predict": 220,
                         },
                     },
                 )
@@ -543,12 +689,18 @@ async def route_request_via_boss(
                         "valid_json": False,
                     }
 
+            clean_prompt_out: Optional[str] = None
+            raw_clean = str(parsed.get("clean_prompt") or "").strip()
+            if len((prompt or "").strip()) <= 700 and raw_clean and _is_valid_spelling_correction(masked_prompt, raw_clean, len(prompt_slots)):
+                clean_prompt_out = restore_code_and_literals(raw_clean, prompt_slots)
+
             res_obj = {
                 "boss_model": boss_model,
                 "target": target,
                 "reason": reason,
                 "routing_ms": routing_ms,
                 "valid_json": True,
+                "clean_prompt": clean_prompt_out,
             }
             _ROUTE_CACHE[ckey] = (time.monotonic(), dict(res_obj))
             if len(_ROUTE_CACHE) > _ROUTE_CACHE_MAX:

@@ -29,6 +29,7 @@ from app.security import (
     resolve_effective_tenant_id,
 )
 from app.services.boss_router import (
+    correct_prompt_for_dispatch,
     get_installed_models_cached,
     maybe_unload_boss_for_specialist,
     needs_exclusive_vram_relay,
@@ -96,6 +97,19 @@ def _compute_ollama_num_ctx(
     # Arrondi au palier 8k supérieur dans la limite du modèle
     needed = ((est_tokens + 8191) // 8192) * 8192
     return min(max_ctx, max(base_ctx, needed))
+
+
+def _replace_last_user_message_text(msgs: List[Dict[str, Any]], corrected_text: str) -> List[Dict[str, Any]]:
+    """Remplace le texte du dernier message `role: user` par la version corrigée (sans fautes) avant dispatch."""
+    clean = (corrected_text or "").strip()
+    if not clean or not msgs:
+        return msgs
+    out = [dict(m) for m in msgs]
+    for idx in range(len(out) - 1, -1, -1):
+        if out[idx].get("role") == "user" and str(out[idx].get("content") or "").strip():
+            out[idx]["content"] = clean
+            break
+    return out
 
 
 def _extract_client_system_context(normalized_msgs: List[Dict[str, str]]) -> str:
@@ -1215,11 +1229,20 @@ def _live_orchestrated_sse_response(
                             "sans jamais inventer de référence de manuel, d'IP, de prix ou de délai."
                         ) + mem_block + client_sys_ctx
 
+                    dispatched_prompt_sse = await correct_prompt_for_dispatch(
+                        prompt,
+                        boss_decision=boss_decision,
+                        boss_model=boss_now,
+                    )
+                    if dispatched_prompt_sse != prompt:
+                        yield emit_status(f"✍️ **Prompt corrigé** — « {dispatched_prompt_sse[:160]} »\n", model_label_out)
+
                     ollama_msgs = [{"role": "system", "content": sys_p}] + [
                         {"role": m["role"], "content": m["content"]}
                         for m in normalized_msgs
                         if m["role"] in ("user", "assistant") and m["content"]
                     ]
+                    ollama_msgs = _replace_last_user_message_text(ollama_msgs, dispatched_prompt_sse)
 
                     # Information claire sur la stratégie GPU (parallèle vs relais exclusif)
                     is_heavy = needs_exclusive_vram_relay(boss_now, used_model)
@@ -2094,6 +2117,16 @@ async def openai_chat_completions(
             allowed_tool_names=tool_names,
             strip_all_reminders=False,
         )
+        # Corrige les fautes d'orthographe/frappe via l'Orchestrateur avant de transmettre à un agent dispatché
+        dispatched_prompt = prompt
+        if dispatched_node_id != "boss-orchestrator" and not has_tool_results:
+            dispatched_prompt = await correct_prompt_for_dispatch(
+                prompt,
+                boss_decision=boss_decision,
+                boss_model=boss_configured,
+            )
+            if dispatched_prompt != prompt:
+                ollama_msgs = _replace_last_user_message_text(ollama_msgs, dispatched_prompt)
         if not any(m.get("role") == "system" for m in ollama_msgs):
             tool_sys = (
                 "Tu es Nexus, un assistant orchestrateur IA local compatible VS Code, OpenAI API et outils externes. "
@@ -2334,6 +2367,11 @@ async def openai_chat_completions(
         boss_ms = int(boss_decision.get("routing_ms") or 0) if boss_decision else 0
         is_delegated_final = dispatched_node_id != "boss-orchestrator"
         if is_delegated_final:
+            spell_line = (
+                f"\nPrompt corrigé transmis : {dispatched_prompt}"
+                if dispatched_prompt != prompt
+                else ""
+            )
             tool_steps.append(
                 make_trace_step(
                     index=len(tool_steps),
@@ -2344,7 +2382,7 @@ async def openai_chat_completions(
                     latency_ms=boss_ms,
                     input_message=prompt,
                     output_message=(
-                        f"Dispatch → {dispatched_agent_label} ({used_model}){fallback_note}\n"
+                        f"Dispatch → {dispatched_agent_label} ({used_model}){fallback_note}{spell_line}\n"
                         f"Chaîne : {dispatched_chain.name if dispatched_chain else 'Direct'}\n"
                         f"Outils disponibles ({len(tool_names)}) : {', '.join(sorted(tool_names))}"
                     ),
@@ -2369,7 +2407,7 @@ async def openai_chat_completions(
                 tokens_in=tok_in,
                 tokens_out=tok_out,
                 tokens_per_sec=real_tps,
-                input_message=prompt,
+                input_message=dispatched_prompt,
                 output_message=agent_out_summary,
                 handoff_label=(f"→ {called_names[0]}()" if len(called_names) == 1 else f"→ {len(called_names)} outils") if tool_calls else "Réponse finale",
             )
@@ -2569,13 +2607,18 @@ async def openai_chat_completions(
                 "sans jamais inventer de référence de manuel, d'IP, de prix ou de délai."
             ) + mem_block_m2 + client_sys_m2
 
+        boss_now = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
+        dispatched_prompt_m2 = await correct_prompt_for_dispatch(
+            prompt,
+            boss_decision=boss_decision,
+            boss_model=boss_now,
+        )
         ollama_msgs = [{"role": "system", "content": sys_p}] + [
             {"role": m["role"], "content": m["content"]}
             for m in normalized_msgs
             if m["role"] in ("user", "assistant") and m["content"]
         ]
-
-        boss_now = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
+        ollama_msgs = _replace_last_user_message_text(ollama_msgs, dispatched_prompt_m2)
         try:
             async with httpx.AsyncClient(timeout=420.0, verify=False, trust_env=False) as client:
                 avail = await get_installed_models_cached(client)
@@ -3016,8 +3059,13 @@ async def openai_chat_completions(
 
     if matched_chain is not None:
         boss_ref_ch = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
+        dispatched_chain_prompt = await correct_prompt_for_dispatch(
+            prompt,
+            boss_decision=boss_decision,
+            boss_model=boss_ref_ch,
+        )
         enriched_prompt = (
-            f"{prompt}\n\nContexte Salle d'archives :\n{rag_ctx}" if rag_ctx else prompt
+            f"{dispatched_chain_prompt}\n\nContexte Salle d'archives :\n{rag_ctx}" if rag_ctx else dispatched_chain_prompt
         )
         if sync_live_tid:
             update_live_trace(

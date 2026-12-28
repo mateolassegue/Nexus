@@ -1407,6 +1407,33 @@ def test_match_created_ui_agent_only_selects_real_interface_agents():
     assert m_none is None
 
 
+def test_orchestrator_spelling_protection_for_code_paths_and_urls():
+    from app.services.boss_router import (
+        _is_valid_spelling_correction,
+        protect_code_and_literals,
+        restore_code_and_literals,
+    )
+
+    raw = "corige le bug dan `backend/app/main.py` et https://example.com/a et ```python\ndef f(): return 1\n```"
+    masked, slots = protect_code_and_literals(raw)
+    assert len(slots) == 3
+    assert "`backend/app/main.py`" not in masked
+    assert "https://example.com/a" not in masked
+    assert "def f()" not in masked
+
+    # Correction valide préservant tous les marqueurs
+    corrected_masked = masked.replace("corige", "corrige").replace("dan ", "dans ")
+    assert _is_valid_spelling_correction(masked, corrected_masked, len(slots)) is True
+    restored = restore_code_and_literals(corrected_masked, slots)
+    assert restored.startswith("corrige le bug dans `backend/app/main.py`")
+    assert "https://example.com/a" in restored
+    assert "```python\ndef f(): return 1\n```" in restored
+
+    # Garde-fou : rejette si un marqueur a disparu ou si le modèle répond à la question
+    assert _is_valid_spelling_correction(masked, "Bonjour voici la réponse", len(slots)) is False
+
+
+
 
 
 
