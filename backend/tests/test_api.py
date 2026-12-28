@@ -1380,6 +1380,34 @@ def test_cluster_and_dashboard_stats_aggregate_prompt_traces(client):
     assert cl["total_tasks"] >= 1
 
 
+def test_match_created_ui_agent_only_selects_real_interface_agents():
+    from types import SimpleNamespace
+    from app.routers.inbound_api import _match_created_ui_agent
+
+    fake_chain = SimpleNamespace(
+        id="chain-code",
+        name="Chaîne Code & Debug Local (T6)",
+        category="Développement & IT",
+        description="Code et relecture qualité",
+        nodes=[
+            {"id": "ag-code", "data": {"node_type": "agent", "label": "Codeur Senior", "model": "qwen2.5-coder:32b", "role": "Génère et corrige du code propre."}},
+            {"id": "ag-review", "data": {"node_type": "tool", "label": "Relecteur Qualité", "model": "deepseek-r1:14b", "role": "Vérifie les bugs et la sécurité."}},
+        ],
+    )
+    # Code -> Codeur Senior
+    m_code = _match_created_ui_agent([fake_chain], "Corrige cette fonction Python", boss_target="agent-coder")
+    assert m_code is not None and m_code[1]["id"] == "ag-code"
+
+    # Audit sécurité -> Relecteur Qualité
+    m_sec = _match_created_ui_agent([fake_chain], "Vérifie les failles de sécurité et bugs", boss_target="agent-auditor")
+    assert m_sec is not None and m_sec[1]["id"] == "ag-review"
+
+    # Aucun agent commercial créé dans l'interface -> None (l'Orchestrateur répond directement sans inventer d'agent)
+    m_none = _match_created_ui_agent([fake_chain], "Rédige un email de relance devis B2B", boss_target="agent-sales")
+    assert m_none is None
+
+
+
 
 
 

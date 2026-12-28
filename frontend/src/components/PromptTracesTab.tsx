@@ -157,7 +157,7 @@ function getRoleStyle(role: string): RoleStyle {
         border: 'border-amber-500/45',
         bar: 'bg-amber-500',
         dot: 'bg-amber-400',
-        label: 'Outil / Vérif',
+        label: 'Outil',
         Icon: Wrench,
       };
     case 'chef':

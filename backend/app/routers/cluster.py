@@ -206,7 +206,7 @@ async def cluster_status(
             if not isinstance(st, dict):
                 continue
             mdl_name = str(st.get("model") or "").strip()
-            if not mdl_name or mdl_name.lower() in ("vs code / openai tool", "modèle interne", "nexus"):
+            if not mdl_name or mdl_name.lower() in ("vs code / openai tool", "outil ide / openai", "modèle interne", "nexus"):
                 continue
             bucket = per_model_stats.setdefault(mdl_name, {"tasks": 0, "tps": [], "lat": []})
             bucket["tasks"] += 1
