@@ -627,6 +627,7 @@ async def route_request_via_boss(
     has_tools: bool = False,
     tool_names: Optional[List[str]] = None,
     has_chains: bool = False,
+    routine_hint: str = "",
     ollama_root: str = "http://127.0.0.1:11434",
 ) -> Dict[str, Any]:
     """Route la requête utilisateur le plus vite possible via le Boss du palier (parallèle-safe)."""
@@ -661,6 +662,8 @@ async def route_request_via_boss(
             boss_model = resolve_boss_model_for_tier(tier_id, installed)
 
             user_msg = f"Demande :\n{prompt[:700]}"
+            if routine_hint:
+                user_msg += f"\n[{routine_hint}]"
             if has_tools:
                 tlist = ", ".join(tool_names or [])
                 user_msg += f"\n[Contexte IDE : outils disponibles = {tlist}]"

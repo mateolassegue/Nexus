@@ -1564,20 +1564,133 @@ def test_dynamic_autonomous_planner_and_opencode_system_context():
     mdl2, _ = _pick_runnable_model_for_agent("agent-coder", "T5", installed_with_coder, "qwen3.5:4b")
     assert mdl2 == "qwen2.5-coder:14b"
 
-    # 4. Résumé lisible du tableau autonome pour le log de graphe
+    # 4. Protocole fichier structuré compact (anglais) + dimensionnement + escalade d'outil `need_tool`
+    from app.services.dynamic_planner import (
+        build_structured_handoff_file,
+        compute_size_profile,
+        detect_user_language,
+        ensure_structured_agent_output,
+        extract_structured_body,
+        parse_need_tool_request,
+    )
+
+    assert detect_user_language("Écris une fonction Python puis audite la sécurité") == "fr"
+    assert detect_user_language("Write a Python function and audit security") == "en"
+    assert compute_size_profile("Courte demande")["mode"] == "compact"
+    assert compute_size_profile("x" * 500)["mode"] == "standard"
+    assert compute_size_profile("x" * 1200)["mode"] == "detailed"
+
     summary = format_plan_board_summary({
         "original_prompt": "ecris code et audit",
-        "brief": "Écris le code puis audite sa sécurité",
+        "brief": "Write parameterized Python code then run OWASP security audit",
+        "user_lang": "fr",
+        "size_mode": "compact",
         "tier": "T5",
+        "boss_model": "qwen3.5:4b",
         "steps": [
-            {"index": 0, "label": "Agent Codeur", "model": "qwen2.5-coder:14b", "objective": "Coder", "next_label": "Auditeur Sécurité"},
-            {"index": 1, "label": "Auditeur Sécurité", "model": "qwen3.5:4b", "objective": "Auditer", "next_label": None},
+            {"index": 0, "agent_key": "agent-coder", "label": "Agent Codeur", "model": "qwen2.5-coder:14b", "objective": "Write code", "tools": [], "next_agent": "agent-auditor"},
+            {"index": 1, "agent_key": "agent-auditor", "label": "Auditeur Sécurité", "model": "qwen3.5:4b", "objective": "Audit code", "tools": ["python_syntax_check"], "next_agent": None},
         ],
     })
-    assert "Brief modifié par l'Orchestrateur" in summary
-    assert "Agent Codeur [qwen2.5-coder:14b]" in summary
-    assert "→  Auditeur Sécurité" in summary
-    assert "→  Réponse finale" in summary
+    assert "plan: T5 | mode: compact | lang: fr->en" in summary
+    assert "1. agent-coder [qwen2.5-coder:14b] tools=[none] -> agent-auditor" in summary
+    assert "2. agent-auditor [qwen3.5:4b] tools=[python_syntax_check] -> transcriber" in summary
+
+    handoff = build_structured_handoff_file(
+        step_num=1,
+        total_steps=2,
+        from_id="orchestrator",
+        to_id="agent-coder",
+        next_id="agent-auditor",
+        task_en="Write SQL safe function",
+        tools=[],
+    )
+    assert "step: 1/2 | orchestrator -> agent-coder | next: agent-auditor | tools: [none]" in handoff
+    assert len(handoff) < 220
+
+    wrapped = ensure_structured_agent_output("def ok(): return 1", from_id="agent-coder", to_id="agent-auditor", step_num=1, total_steps=2)
+    assert wrapped.startswith("step: 1/2 | agent-coder -> agent-auditor | status: ok")
+    # Pas de double en-tête imbriqué lors du relais suivant
+    assert extract_structured_body(wrapped) == "def ok(): return 1"
+
+    # Détection d'escalade d'outil à la demande par un agent aval
+    assert parse_need_tool_request("need_tool: rag_search | query: MISRA-C rules") == ("rag_search", "MISRA-C rules")
+    assert parse_need_tool_request("need_tool: python_syntax_check") == ("python_syntax_check", "")
+    assert parse_need_tool_request("need_tool: unknown_xyz") is None
+
+
+def test_procedural_routine_memory_hybrid_and_safety(client):
+    """Vérifie la Mémoire des Routines (algorithme hybride rapide, sécurité destructive, action vs Q&A statique et isolation tenant)."""
+    import asyncio
+    from app.database import SessionLocal
+    from app.services.routine_memory import (
+        is_destructive_prompt,
+        is_static_cache_eligible,
+        lexical_similarity,
+        lookup_learned_routine,
+        normalize_prompt,
+        record_learned_routine,
+    )
+
+    # 1. Sécurité & séparation action vs question statique
+    assert is_destructive_prompt("rm -rf /tmp/prod") is True
+    assert is_destructive_prompt("supprime toute la base de données") is True
+    assert is_destructive_prompt("relance l'application Nexus") is False
+    assert is_static_cache_eligible("relance l'application Nexus") is False
+    assert is_static_cache_eligible("quelle est la météo aujourd'hui à Paris ?") is False
+    assert is_static_cache_eligible("Quelle est la différence entre TCP et UDP ?") is True
+
+    # 2. Similarité lexicale rapide sur paraphrases/fautes de frappe
+    sim_close = lexical_similarity(normalize_prompt("relance l'application nexus"), normalize_prompt("relancer l'appli nexus"))
+    assert sim_close >= 0.65
+
+    # 3. Enregistrement SQLite + Fast-Replay exact + Hint/Replay sémantique + isolation tenant
+    async def _exercise():
+        with SessionLocal() as db:
+            # Destructif jamais enregistré
+            assert await record_learned_routine(
+                db, tenant_id="tenant-alpha", prompt="rm -rf /var/data", kind="tool_routine", routed_to="agent-devops", use_embeddings=False
+            ) is None
+
+            # Enregistre une routine d'action multi-étapes avec vecteur simulé
+            vec_restart = [0.6, 0.8, 0.0]
+            rid = await record_learned_routine(
+                db,
+                tenant_id="tenant-alpha",
+                prompt="Relance l'application Nexus sur le port 8000",
+                kind="dynamic_plan",
+                routed_to="chain",
+                plan_steps=[{"agent_key": "agent-devops", "objective": "Restart app on 8000", "tools": []}],
+                tools_used=["bash"],
+                precomputed_embedding=vec_restart,
+                use_embeddings=False,
+            )
+            assert rid is not None
+
+            # Exact match -> fast_replay en < 50 ms
+            m_exact = await lookup_learned_routine(
+                db, tenant_id="tenant-alpha", prompt="relance l'application nexus sur le port 8000", use_embeddings=False
+            )
+            assert m_exact["match_tier"] == "fast_replay"
+            assert m_exact["similarity"] == 1.0
+            assert m_exact["routine"]["kind"] == "dynamic_plan"
+
+            # Autre tenant -> miss (isolation stricte)
+            m_other = await lookup_learned_routine(
+                db, tenant_id="tenant-beta", prompt="relance l'application nexus sur le port 8000", use_embeddings=False
+            )
+            assert m_other["match_tier"] == "miss"
+
+    asyncio.run(_exercise())
+
+    # 4. Endpoint GET /api/routines accessible une fois authentifié
+    login_r = client.post("/api/auth/login", json={"email": "operateur@alpha-elec.local", "password": "AlphaDemo2026!"})
+    assert login_r.status_code == 200
+    r_list = client.get("/api/routines")
+    assert r_list.status_code == 200
+    items = r_list.json()
+    assert any("Relance l'application Nexus" in it["prompt_raw"] for it in items)
+
 
 
 

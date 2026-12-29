@@ -307,3 +307,24 @@ class PromptTrace(Base):
     models_used = Column(JSON, nullable=False, default=list)
     steps = Column(JSON, nullable=False, default=list)
     created_at = Column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class LearnedRoutine(Base):
+    """Mémoire procédurale des routines & plans réussis (algorithme hybride lexical + bge-m3)."""
+
+    __tablename__ = "learned_routines"
+
+    id = Column(String(64), primary_key=True, index=True)
+    tenant_id = Column(String(64), nullable=True, index=True)
+    prompt_raw = Column(Text, nullable=False)
+    prompt_norm = Column(Text, nullable=False, index=True)
+    embedding = Column(JSON, nullable=True)  # vecteur bge-m3 normalisé (optionnel si hors-ligne)
+    kind = Column(String(32), nullable=False, default="specialist")  # dynamic_plan | specialist | tool_routine | static_qa
+    routed_to = Column(String(80), nullable=False, default="direct")
+    plan_steps = Column(JSON, nullable=False, default=list)  # [{agent_key, objective, tools}]
+    tools_used = Column(JSON, nullable=False, default=list)
+    cached_reply = Column(Text, nullable=True)  # uniquement pour static_qa sûr
+    hit_count = Column(Integer, nullable=False, default=1)
+    success_count = Column(Integer, nullable=False, default=1)
+    last_used_at = Column(DateTime(timezone=True), default=utcnow, index=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)

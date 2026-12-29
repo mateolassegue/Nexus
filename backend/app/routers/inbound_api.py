@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app.data.ecosystem_presets import ECOSYSTEM_AGENTS, get_ecosystem_agent, resolve_agent_for_tier
 from app.data.enterprise_library import ENTERPRISE_CHAIN_TEMPLATES, match_enterprise_template
 from app.database import SessionLocal, get_db
-from app.models import AgentChain, Connector, InboundApiKey, TelemetryEvent, Tenant, User
+from app.models import AgentChain, Connector, InboundApiKey, LearnedRoutine, TelemetryEvent, Tenant, User
 from app.routers.chef import _bg_activate_chain_models
 from app.security import (
     decrypt_secret,
@@ -41,6 +41,13 @@ from app.services.boss_router import (
 from app.services.chain_runner import execute_chain_real
 from app.services.dynamic_planner import build_dynamic_agent_plan, execute_dynamic_plan
 from app.services.local_rag import search_tenant_documents
+from app.services.routine_memory import (
+    format_routine_hint,
+    is_static_cache_eligible,
+    lookup_learned_routine,
+    record_learned_routine,
+    touch_routine_hit,
+)
 from app.services.prompt_trace import (
     abort_live_trace,
     build_steps_from_chain_result,
@@ -523,6 +530,36 @@ def revoke_inbound_key(
 
 
 # --- Passerelle OpenAI-compatible pour les applications clientes ---
+
+
+@router.get("/api/routines", summary="Lister les routines apprises en mémoire procédurale")
+def list_learned_routines(
+    tenant_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    eff_tid = resolve_effective_tenant_id(user, tenant_id)
+    q = db.query(LearnedRoutine)
+    if eff_tid:
+        q = q.filter(LearnedRoutine.tenant_id == eff_tid)
+    rows = q.order_by(LearnedRoutine.last_used_at.desc()).limit(limit).all()
+    return [
+        {
+            "id": r.id,
+            "tenant_id": r.tenant_id,
+            "prompt_raw": r.prompt_raw,
+            "kind": r.kind,
+            "routed_to": r.routed_to,
+            "plan_steps": r.plan_steps or [],
+            "tools_used": r.tools_used or [],
+            "has_cached_reply": bool(r.cached_reply),
+            "hit_count": r.hit_count,
+            "success_count": r.success_count,
+            "last_used_at": r.last_used_at.isoformat() if r.last_used_at else None,
+        }
+        for r in rows
+    ]
 
 
 @router.get("/v1/models", summary="Lister les chaînes Nexus disponibles (format OpenAI)")
@@ -1741,10 +1778,15 @@ def _live_orchestrated_sse_response(
                     dyn_label,
                 )
                 dyn_t0 = time.perf_counter()
+                with SessionLocal() as sdb:
+                    dyn_tenant = sdb.query(Tenant).filter(Tenant.id == tenant_id).first()
+                    if dyn_tenant is not None:
+                        sdb.expunge(dyn_tenant)
                 dyn_task = asyncio.create_task(
                     execute_dynamic_plan(
                         plan=dyn_plan,
                         user_input=prompt,
+                        tenant=dyn_tenant,
                         client_sys_ctx=client_sys_ctx,
                         max_tokens=eff_max_tokens,
                         live_trace_id=live_tid,
@@ -1945,11 +1987,11 @@ def _live_orchestrated_sse_response(
                     latency_ms=int(boss_decision.get("routing_ms") or 0) if boss_decision else 0,
                     input_message=prompt,
                     output_message=(
-                        f"Traitement direct par le Boss ({used_model})\nMotif : {boss_decision.get('reason') or 'réponse directe'}"
+                        f"route: direct | model: {used_model} | reason: {boss_decision.get('reason') or 'direct'}"
                         if boss_decision
-                        else f"Point d'entrée Nexus → {used_model} (appel direct)"
+                        else f"route: direct | model: {used_model} | reason: explicit_model"
                     ),
-                    handoff_label="→ Salle d'archives (RAG)" if rag_ctx else "Traitement direct",
+                    handoff_label="→ Salle d'archives (RAG)" if rag_ctx else "Direct",
                 )
             )
             si += 1
@@ -2133,11 +2175,125 @@ async def openai_chat_completions(
             ],
         )
 
+    routine_match: Optional[Dict[str, Any]] = None
+    routine_hint_str = ""
+    if not has_tool_results and not is_meta_task and not _is_small_talk(prompt):
+        routine_match = await lookup_learned_routine(
+            db,
+            tenant_id=key_obj.tenant_id,
+            prompt=prompt,
+            has_tools=has_tools,
+        )
+        if routine_match.get("match_tier") == "hint":
+            routine_hint_str = format_routine_hint(routine_match)
+
+    # Fast-Replay immédiat pour une question statique pure déjà validée (≥ 94 %, ~15-25 ms, zéro appel LLM)
+    if (
+        routine_match
+        and routine_match.get("match_tier") == "fast_replay"
+        and not has_tools
+        and not payload.stream
+        and req_model_low in ("", "nexus", "nexus-auto", "auto", "boss")
+        and isinstance(routine_match.get("routine"), dict)
+        and routine_match["routine"].get("kind") == "static_qa"
+        and routine_match["routine"].get("cached_reply")
+    ):
+        rtn_hit = routine_match["routine"]
+        touch_routine_hit(db, rtn_hit["id"])
+        cached_txt = str(rtn_hit["cached_reply"])
+        lookup_ms = int(routine_match.get("lookup_ms") or 0)
+        total_ms = int((time.perf_counter() - t0) * 1000)
+        pct_sim = int(round(float(routine_match.get("similarity") or 1.0) * 100))
+        boss_cfg_cache = get_configured_orchestrator() or "qwen3.5:4b"
+        tok_est = max(1, len(cached_txt) // 4)
+        finish_live_trace(
+            db,
+            sync_live_tid,
+            final_output=cached_txt,
+            steps=[
+                make_trace_step(
+                    index=0,
+                    node_id="routine-memory",
+                    label=f"Mémoire Routine ({pct_sim}%)",
+                    role="boss",
+                    model="bge-m3+lexical",
+                    latency_ms=lookup_ms,
+                    tokens_out=tok_est,
+                    status="ok",
+                    input_message=prompt,
+                    output_message=f"🧠 Fast-Replay ({pct_sim}% · {lookup_ms} ms) — question statique reconnue :\n« {rtn_hit['prompt_raw'][:180]} »\n\n{cached_txt}",
+                    handoff_label="Réponse mémorisée",
+                )
+            ],
+            chain_id=rtn_hit["id"],
+            chain_name=f"Mémoire Routine ({pct_sim}% · {lookup_ms} ms)",
+            route_type="fast_path",
+            status="completed",
+            total_latency_ms=total_ms,
+            total_tokens=tok_est,
+        )
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": f"routine-memory:{boss_cfg_cache}",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": cached_txt},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": max(1, len(prompt) // 4), "completion_tokens": tok_est, "total_tokens": max(1, len(prompt) // 4) + tok_est},
+            "nexus_orchestration": {
+                "boss_model": boss_cfg_cache,
+                "routed_to": "direct",
+                "routing_ms": lookup_ms,
+                "reason": f"routine_memory:static_qa ({pct_sim}%)",
+                "tier": active_tier_id,
+                "routine_memory": {
+                    "match_tier": "fast_replay",
+                    "similarity": routine_match.get("similarity"),
+                    "routine_id": rtn_hit["id"],
+                    "kind": "static_qa",
+                    "lookup_ms": lookup_ms,
+                    "hit_count": int(rtn_hit.get("hit_count") or 1) + 1,
+                },
+            },
+        }
+
     if req_model_low in ("", "nexus", "nexus-auto", "auto", "boss") and not has_tool_results:
         if is_meta_task:
             boss_decision = None  # Réponse rapide directe sur le Boss chaud (titre/tags Open WebUI)
         elif _is_small_talk(prompt) and not has_tools:
             boss_decision = None  # Réponse directe rapide sur le Boss (streaming ou Fast-Path)
+        elif (
+            routine_match
+            and routine_match.get("match_tier") == "fast_replay"
+            and not has_tools
+            and isinstance(routine_match.get("routine"), dict)
+            and routine_match["routine"].get("kind") in ("dynamic_plan", "specialist")
+        ):
+            # Fast-Replay du routage depuis la Mémoire des Routines : 0 appel LLM de routage (~15 ms) !
+            rtn_hit = routine_match["routine"]
+            touch_routine_hit(db, rtn_hit["id"])
+            pct_sim = int(round(float(routine_match.get("similarity") or 1.0) * 100))
+            boss_cfg_r = get_configured_orchestrator() or "qwen3.5:4b"
+            boss_decision = {
+                "boss_model": boss_cfg_r,
+                "target": rtn_hit.get("routed_to") or ("chain" if rtn_hit.get("kind") == "dynamic_plan" else "direct"),
+                "reason": f"routine_memory:fast_replay ({pct_sim}% · {routine_match.get('lookup_ms', 0)} ms)",
+                "routing_ms": int(routine_match.get("lookup_ms") or 0),
+                "valid_json": True,
+                "routine_memory": {
+                    "match_tier": "fast_replay",
+                    "similarity": routine_match.get("similarity"),
+                    "routine_id": rtn_hit["id"],
+                    "kind": rtn_hit.get("kind"),
+                    "lookup_ms": int(routine_match.get("lookup_ms") or 0),
+                    "hit_count": int(rtn_hit.get("hit_count") or 1) + 1,
+                },
+            }
         else:
             t_names_for_boss = sorted(sanitized_tool_names)
             has_any_chains = (
@@ -2155,7 +2311,16 @@ async def openai_chat_completions(
                 has_tools=False if has_tools else False,
                 tool_names=t_names_for_boss,
                 has_chains=has_any_chains,
+                routine_hint=routine_hint_str,
             )
+            if routine_match and routine_match.get("match_tier") == "hint" and routine_match.get("routine"):
+                boss_decision["routine_memory"] = {
+                    "match_tier": "hint",
+                    "similarity": routine_match.get("similarity"),
+                    "routine_id": routine_match["routine"]["id"],
+                    "kind": routine_match["routine"].get("kind"),
+                    "lookup_ms": int(routine_match.get("lookup_ms") or 0),
+                }
 
     # --- MODE 1 : APPEL D'OUTILS OPENAI (VS Code / Continue / Cline / Cursor / n8n / Agents Outils) ---
     if has_tools:
@@ -2269,6 +2434,17 @@ async def openai_chat_completions(
                 "Lis les fichiers liés avant d'appeler une méthode d'un autre module. "
                 "Pour tout chemin de fichier relatif, résous-le strictement depuis le répertoire de travail (Working directory) indiqué dans le contexte système."
             )
+            if (
+                routine_match
+                and routine_match.get("match_tier") in ("fast_replay", "hint")
+                and isinstance(routine_match.get("routine"), dict)
+                and routine_match["routine"].get("tools_used")
+            ):
+                pct_t = int(round(float(routine_match.get("similarity") or 0.0) * 100))
+                prev_t = ", ".join(routine_match["routine"]["tools_used"])
+                agent_role_parts.append(
+                    f"MÉMOIRE ROUTINE ({pct_t}%) : sur une demande similaire déjà réussie, les outils efficaces utilisés étaient [{prev_t}]. Ré-exécute l'action en t'en inspirant."
+                )
         universal_directive = "\n".join(agent_role_parts)
 
         if not any(m.get("role") == "system" for m in ollama_msgs):
@@ -2700,6 +2876,16 @@ async def openai_chat_completions(
                 total_latency_ms=lat_ms,
                 total_tokens=t_in + t_out,
             )
+            if tcs and not has_tool_results:
+                await record_learned_routine(
+                    target_db,
+                    tenant_id=key_obj.tenant_id,
+                    prompt=prompt,
+                    kind="tool_routine",
+                    routed_to=routed_agent_key or "agent-coder",
+                    tools_used=c_names,
+                    precomputed_embedding=(routine_match.get("query_embedding") if routine_match else None),
+                )
             return {
                 "tool_calls": tcs,
                 "reply_txt": r_txt,
@@ -3088,12 +3274,12 @@ async def openai_chat_completions(
                 latency_ms=int(boss_decision.get("routing_ms") or 0) if boss_decision else 0,
                 input_message=prompt,
                 output_message=(
-                    f"Délégation → {resolved_ag['name']} ({used_model})\nMotif : {boss_decision.get('reason') or 'routage sémantique'}"
+                    f"step: 1/1 | boss -> {eco_agent_direct['key']} [{used_model}] | reason: {boss_decision.get('reason') or 'semantic_route'}"
                     if boss_decision
-                    else f"Point d'entrée Nexus → {resolved_ag['name']} ({used_model})"
+                    else f"step: 1/1 | boss -> {eco_agent_direct['key']} [{used_model}] | reason: explicit_agent"
                 ),
                 handoff_label=(
-                    "→ Recherche Web" if web_ctx else ("→ Salle d'archives (RAG)" if rag_ctx else f"→ {resolved_ag['name']}")
+                    "→ Web" if web_ctx else ("→ RAG" if rag_ctx else f"→ {resolved_ag['name']}")
                 ),
             )
         )
@@ -3157,6 +3343,15 @@ async def openai_chat_completions(
             total_latency_ms=latency_ms,
             total_tokens=tok_in + tok_out,
         )
+        if not is_meta_task:
+            await record_learned_routine(
+                db,
+                tenant_id=key_obj.tenant_id,
+                prompt=prompt,
+                kind="specialist",
+                routed_to=eco_agent_direct["key"],
+                precomputed_embedding=(routine_match.get("query_embedding") if routine_match else None),
+            )
         model_label_out = (
             f"boss:{boss_decision['boss_model']}->{eco_agent_direct['key']}@{used_model}"
             if boss_decision
@@ -3196,6 +3391,11 @@ async def openai_chat_completions(
                 "routing_ms": boss_decision["routing_ms"],
                 "reason": boss_decision.get("reason", ""),
                 "tier": tier_id,
+                **(
+                    {"routine_memory": boss_decision["routine_memory"]}
+                    if boss_decision.get("routine_memory")
+                    else {}
+                ),
             }
         return resp_agent_obj
 
@@ -3281,7 +3481,7 @@ async def openai_chat_completions(
     if tenant and not is_meta_task:
         try:
             rag_res = await search_tenant_documents(tenant, prompt, top_k=4)
-            hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.42]
+            hits = [h for h in (rag_res.get("hits") or []) if h.get("score", 0) >= 0.62]
             if hits:
                 rag_ctx = "\n\n".join(f"[{h['source']}]\n{h['text']}" for h in hits)
         except Exception:
@@ -3371,17 +3571,18 @@ async def openai_chat_completions(
                 completion_tokens=max(1, total_tokens - (total_tokens // 3)),
             )
     elif boss_decision is not None and boss_decision.get("target") == "chain":
-        # Mode tableau n8n autonome : l'Orchestrateur génère dynamiquement la colonne d'agents selon le PC
+        # Mode tableau n8n autonome : l'Orchestrateur génère dynamiquement la colonne d'agents + outils ciblés
         client_sys_dyn = _extract_client_system_context(normalized_msgs) if not is_meta_task else ""
         dyn_plan = await build_dynamic_agent_plan(
             prompt=prompt,
             tier_id=active_tier_id,
             boss_decision=boss_decision,
+            routine_match=routine_match,
         )
         dynamic_res = await execute_dynamic_plan(
             plan=dyn_plan,
             user_input=prompt,
-            rag_ctx=rag_ctx,
+            tenant=tenant,
             client_sys_ctx=client_sys_dyn,
             max_tokens=eff_max_tokens,
             live_trace_id=sync_live_tid,
@@ -3591,6 +3792,23 @@ async def openai_chat_completions(
             total_latency_ms=latency_ms,
             total_tokens=total_tokens,
         )
+        if ok_status:
+            plan_obj = dynamic_res.get("plan") or {}
+            used_t = [
+                t
+                for s in (plan_obj.get("steps") or [])
+                for t in list(s.get("tools") or []) + list(s.get("requested_tools") or [])
+            ]
+            await record_learned_routine(
+                db,
+                tenant_id=key_obj.tenant_id,
+                prompt=prompt,
+                kind="dynamic_plan",
+                routed_to="chain",
+                plan_steps=plan_obj.get("steps") or [],
+                tools_used=used_t,
+                precomputed_embedding=(routine_match.get("query_embedding") if routine_match else None),
+            )
     elif matched_chain is not None:
         m3_steps = build_steps_from_chain_result(
             user_input=prompt,
@@ -3624,11 +3842,11 @@ async def openai_chat_completions(
                 latency_ms=int(boss_decision.get("routing_ms") or 0) if boss_decision else 0,
                 input_message=prompt,
                 output_message=(
-                    f"Traitement direct ({used_model})\nMotif : {boss_decision.get('reason') or 'direct'}"
+                    f"route: direct | model: {used_model} | reason: {boss_decision.get('reason') or 'direct'}"
                     if boss_decision
-                    else f"Point d'entrée Nexus → {used_model} (appel direct)"
+                    else f"route: direct | model: {used_model} | reason: explicit_model"
                 ),
-                handoff_label="→ Salle d'archives (RAG)" if rag_ctx else "→ Réponse directe",
+                handoff_label="→ RAG" if rag_ctx else "→ Direct",
             )
         )
         d_i += 1
@@ -3674,6 +3892,16 @@ async def openai_chat_completions(
             total_latency_ms=latency_ms,
             total_tokens=total_tokens,
         )
+        if ok_status and content and is_static_cache_eligible(prompt, has_tools=False):
+            await record_learned_routine(
+                db,
+                tenant_id=key_obj.tenant_id,
+                prompt=prompt,
+                kind="static_qa",
+                routed_to="direct",
+                cached_reply=content,
+                precomputed_embedding=(routine_match.get("query_embedding") if routine_match else None),
+            )
     else:
         abort_live_trace(sync_live_tid)
 
@@ -3723,6 +3951,8 @@ async def openai_chat_completions(
                     for s in ((dynamic_res.get("plan") or {}).get("steps") or [])
                 ],
             }
+        if boss_decision.get("routine_memory"):
+            orch_payload["routine_memory"] = boss_decision["routine_memory"]
         resp_final["nexus_orchestration"] = orch_payload
     return resp_final
 

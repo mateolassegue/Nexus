@@ -414,24 +414,21 @@ export const PromptTracesTab: React.FC<Props> = ({ traces, search }) => {
                           primaryMessage: st.input_message || tr.prompt_text || '—',
                         });
                       } else if (prevStep) {
-                        const prevOut = prevStep.output_message || prevStep.error || '—';
-                        const nextIn = st.input_message || '';
-                        const hasDifferentInput =
-                          Boolean(nextIn.trim()) && nextIn.trim() !== prevOut.trim();
+                        const transitMsg =
+                          (st.input_message || '').trim() ||
+                          (prevStep.output_message || '').trim() ||
+                          prevStep.error ||
+                          '—';
                         setPopup({
                           fromLabel: prevStep.label,
                           fromModel: prevStep.model,
                           toLabel: st.label,
                           toModel: st.model,
-                          handoffLabel: prevStep.handoff_label || 'Échange intermédiaire',
+                          handoffLabel: prevStep.handoff_label || 'Message transmis',
                           latencyMs: prevStep.latency_ms,
                           tokensOut: prevStep.tokens_out,
-                          primaryTitle: `Message produit par ${prevStep.label}`,
-                          primaryMessage: prevOut,
-                          secondaryTitle: hasDifferentInput
-                            ? `Contexte complet reçu par ${st.label}`
-                            : undefined,
-                          secondaryMessage: hasDifferentInput ? nextIn : undefined,
+                          primaryTitle: `Message transmis (${prevStep.label} → ${st.label})`,
+                          primaryMessage: transitMsg,
                         });
                       }
                     };
