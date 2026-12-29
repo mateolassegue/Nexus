@@ -39,6 +39,7 @@ from app.services.boss_router import (
     vram_coordinator,
 )
 from app.services.chain_runner import execute_chain_real
+from app.services.dynamic_planner import build_dynamic_agent_plan, execute_dynamic_plan
 from app.services.local_rag import search_tenant_documents
 from app.services.prompt_trace import (
     abort_live_trace,
@@ -135,7 +136,10 @@ def _replace_last_user_message_text(msgs: List[Dict[str, Any]], corrected_text: 
 
 
 def _extract_client_system_context(normalized_msgs: List[Dict[str, str]]) -> str:
-    """Conserve le contexte `role: system` / `developer` envoyé par Open WebUI ou VS Code."""
+    """Conserve le contexte `role: system` / `developer` envoyé par Open WebUI, OpenCode ou VS Code.
+
+    Préserve toujours la tête ET la fin (où OpenCode / Claude Code / Cline placent `<env>` et `Working directory`).
+    """
     parts = [
         m["content"].strip()
         for m in normalized_msgs
@@ -144,8 +148,8 @@ def _extract_client_system_context(normalized_msgs: List[Dict[str, str]]) -> str
     if not parts:
         return ""
     joined = "\n\n".join(parts)
-    if len(joined) > 4000:
-        joined = joined[:4000]
+    if len(joined) > 8000:
+        joined = f"{joined[:3500]}\n\n[...]\n\n{joined[-4500:]}"
     return f"\n\nContexte système transmis par le client :\n{joined}"
 
 
@@ -1717,6 +1721,77 @@ def _live_orchestrated_sse_response(
                 yield "data: [DONE]\n\n"
                 return
 
+            if matched_chain_id is None and boss_decision and boss_decision.get("target") == "chain":
+                dyn_label = f"boss:{boss_decision['boss_model']}->dynamic-plan"
+                cur_model = dyn_label
+                yield emit_status(
+                    f"🧭 **Tableau Autonome Nexus** — Planification des agents selon le matériel ({active_tier_id})...\n",
+                    dyn_label,
+                )
+                dyn_plan = await build_dynamic_agent_plan(
+                    prompt=prompt,
+                    tier_id=active_tier_id,
+                    boss_decision=boss_decision,
+                )
+                plan_steps_lbl = " → ".join(
+                    f"{st['label']} (`{st['model']}`)" for st in (dyn_plan.get("steps") or [])
+                )
+                yield emit_status(
+                    f"📋 **Plan autonome ({len(dyn_plan.get('steps') or [])} étapes)** : {plan_steps_lbl}\n",
+                    dyn_label,
+                )
+                dyn_t0 = time.perf_counter()
+                dyn_task = asyncio.create_task(
+                    execute_dynamic_plan(
+                        plan=dyn_plan,
+                        user_input=prompt,
+                        client_sys_ctx=client_sys_ctx,
+                        max_tokens=eff_max_tokens,
+                        live_trace_id=live_tid,
+                    )
+                )
+                try:
+                    while not dyn_task.done():
+                        done_d, _ = await asyncio.wait({dyn_task}, timeout=4.0)
+                        if not done_d:
+                            yield emit_status(
+                                f"⏳ **Plan autonome** — Relais inter-agents en cours ({int(time.perf_counter() - dyn_t0)} s)...\n",
+                                dyn_label,
+                            )
+                    res_dyn = dyn_task.result()
+                except BaseException:
+                    dyn_task.cancel()
+                    raise
+
+                out_txt = res_dyn.get("final_output") or ""
+                tot_tok = int(res_dyn.get("total_tokens") or 0)
+                dyn_latency_ms = int((time.perf_counter() - t0) * 1000)
+                with SessionLocal() as sdb:
+                    finish_live_trace(
+                        sdb,
+                        live_tid,
+                        final_output=out_txt,
+                        steps=res_dyn.get("steps") or [],
+                        chain_id="dynamic-plan",
+                        chain_name=f"Autonome : {res_dyn.get('plan_title') or 'Plan'}",
+                        route_type="dynamic_plan",
+                        status=str(res_dyn.get("run_status") or "completed"),
+                        total_latency_ms=dyn_latency_ms,
+                        total_tokens=tot_tok,
+                    )
+                    live_finished = True
+                yield emit_status(f"✅ **Plan autonome terminé** ({tot_tok} tokens)\n", dyn_label)
+                yield emit_content(out_txt, dyn_label)
+                yield _sse_chunk(
+                    cid,
+                    created,
+                    dyn_label,
+                    finish_reason="stop",
+                    usage={"prompt_tokens": max(1, tot_tok // 3), "completion_tokens": max(1, tot_tok - tot_tok // 3), "total_tokens": tot_tok},
+                )
+                yield "data: [DONE]\n\n"
+                return
+
             # --- BRANCHE C : RÉPONSE DIRECTE PAR LE BOSS (STREAMING LIVE) ---
             used_model = (
                 req_model_raw
@@ -1859,21 +1934,25 @@ def _live_orchestrated_sse_response(
             direct_tps = round(direct_tok_out / (direct_eval_ns / 1e9), 1) if direct_eval_ns > 0 else 0.0
             steps_c: List[Dict[str, Any]] = []
             si = 0
-            if boss_decision:
-                steps_c.append(
-                    make_trace_step(
-                        index=si,
-                        node_id="boss-router",
-                        label="Boss Orchestrateur",
-                        role="boss",
-                        model=str(boss_decision.get("boss_model") or used_model),
-                        latency_ms=int(boss_decision.get("routing_ms") or 0),
-                        input_message=prompt,
-                        output_message=f"Traitement direct par le Boss ({used_model})\nMotif : {boss_decision.get('reason') or 'réponse directe'}",
-                        handoff_label="Traitement direct",
-                    )
+            # Toujours placer l'Orchestrateur en étape 0 (avant RAG et modèle) pour un graphe cohérent
+            steps_c.append(
+                make_trace_step(
+                    index=si,
+                    node_id="boss-router",
+                    label="Boss Orchestrateur",
+                    role="boss",
+                    model=str((boss_decision.get("boss_model") if boss_decision else None) or used_model),
+                    latency_ms=int(boss_decision.get("routing_ms") or 0) if boss_decision else 0,
+                    input_message=prompt,
+                    output_message=(
+                        f"Traitement direct par le Boss ({used_model})\nMotif : {boss_decision.get('reason') or 'réponse directe'}"
+                        if boss_decision
+                        else f"Point d'entrée Nexus → {used_model} (appel direct)"
+                    ),
+                    handoff_label="→ Salle d'archives (RAG)" if rag_ctx else "Traitement direct",
                 )
-                si += 1
+            )
+            si += 1
             if rag_ctx:
                 steps_c.append(
                     make_trace_step(
@@ -2187,7 +2266,8 @@ async def openai_chat_completions(
                 "DISCIPLINE OUTILS : quand l'utilisateur demande de créer, modifier, corriger ou tester du code "
                 "(et sauf s'il demande explicitement de ne rien modifier), appelle immédiatement les outils disponibles "
                 "au lieu d'annoncer « je vais faire... » ou de coller le code corrigé uniquement dans le chat. "
-                "Lis les fichiers liés avant d'appeler une méthode d'un autre module."
+                "Lis les fichiers liés avant d'appeler une méthode d'un autre module. "
+                "Pour tout chemin de fichier relatif, résous-le strictement depuis le répertoire de travail (Working directory) indiqué dans le contexte système."
             )
         universal_directive = "\n".join(agent_role_parts)
 
@@ -2299,11 +2379,9 @@ async def openai_chat_completions(
 
         if sync_live_tid:
             m1_live: List[Dict[str, Any]] = []
-            for inc in incoming_tool_steps:
-                inc["index"] = len(m1_live)
-                m1_live.append(inc)
             is_delegated_to_ui_agent = dispatched_node_id != "boss-orchestrator"
-            if is_delegated_to_ui_agent:
+            # Toujours placer l'Orchestrateur en index 0 (avant les résultats d'outils entrants et l'agent)
+            if is_delegated_to_ui_agent or incoming_tool_steps:
                 m1_live.append(
                     make_trace_step(
                         index=len(m1_live),
@@ -2319,9 +2397,16 @@ async def openai_chat_completions(
                             f"Chaîne : {dispatched_chain.name if dispatched_chain else 'Direct'}\n"
                             f"Outils disponibles ({len(tool_names)}) : {', '.join(sorted(tool_names)[:15])}"
                         ),
-                        handoff_label=f"→ {dispatched_agent_label}",
+                        handoff_label=(
+                            f"Relais résultat outil → {dispatched_agent_label}"
+                            if incoming_tool_steps
+                            else f"→ {dispatched_agent_label}"
+                        ),
                     )
                 )
+            for inc in incoming_tool_steps:
+                inc["index"] = len(m1_live)
+                m1_live.append(inc)
             m1_live.append(
                 make_trace_step(
                     index=len(m1_live),
@@ -2515,13 +2600,10 @@ async def openai_chat_completions(
             )
 
             t_steps: List[Dict[str, Any]] = []
-            for inc in incoming_tool_steps:
-                inc["index"] = len(t_steps)
-                t_steps.append(inc)
-
             boss_ms = int(boss_decision.get("routing_ms") or 0) if boss_decision else 0
             is_del_final = dispatched_node_id != "boss-orchestrator"
-            if is_del_final:
+            # Toujours placer l'Orchestrateur en index 0 (avant les résultats d'outils entrants et l'agent)
+            if is_del_final or incoming_tool_steps:
                 spell_line = (
                     f"\nPrompt corrigé transmis : {dispatched_prompt}"
                     if dispatched_prompt != prompt
@@ -2541,9 +2623,16 @@ async def openai_chat_completions(
                             f"Chaîne : {dispatched_chain.name if dispatched_chain else 'Direct'}\n"
                             f"Outils disponibles ({len(tool_names)}) : {', '.join(sorted(tool_names))}"
                         ),
-                        handoff_label=f"→ {dispatched_agent_label}",
+                        handoff_label=(
+                            f"Relais résultat outil → {dispatched_agent_label}"
+                            if incoming_tool_steps
+                            else f"→ {dispatched_agent_label}"
+                        ),
                     )
                 )
+            for inc in incoming_tool_steps:
+                inc["index"] = len(t_steps)
+                t_steps.append(inc)
 
             c_names = [str((tc.get("function") or {}).get("name") or "outil") for tc in tcs]
             ag_out = (
@@ -2988,21 +3077,27 @@ async def openai_chat_completions(
         )
         m2_steps: List[Dict[str, Any]] = []
         m2i = 0
-        if boss_decision:
-            m2_steps.append(
-                make_trace_step(
-                    index=m2i,
-                    node_id="boss-router",
-                    label="Boss Orchestrateur",
-                    role="boss",
-                    model=str(boss_decision.get("boss_model") or ""),
-                    latency_ms=int(boss_decision.get("routing_ms") or 0),
-                    input_message=prompt,
-                    output_message=f"Délégation → {resolved_ag['name']} ({used_model})\nMotif : {boss_decision.get('reason') or 'routage sémantique'}",
-                    handoff_label=f"→ {resolved_ag['name']}",
-                )
+        # Toujours placer l'Orchestrateur en étape 0 (avant Web/RAG et l'agent spécialiste)
+        m2_steps.append(
+            make_trace_step(
+                index=m2i,
+                node_id="boss-router",
+                label="Boss Orchestrateur",
+                role="boss",
+                model=str((boss_decision.get("boss_model") if boss_decision else None) or get_configured_orchestrator() or used_model),
+                latency_ms=int(boss_decision.get("routing_ms") or 0) if boss_decision else 0,
+                input_message=prompt,
+                output_message=(
+                    f"Délégation → {resolved_ag['name']} ({used_model})\nMotif : {boss_decision.get('reason') or 'routage sémantique'}"
+                    if boss_decision
+                    else f"Point d'entrée Nexus → {resolved_ag['name']} ({used_model})"
+                ),
+                handoff_label=(
+                    "→ Recherche Web" if web_ctx else ("→ Salle d'archives (RAG)" if rag_ctx else f"→ {resolved_ag['name']}")
+                ),
             )
-            m2i += 1
+        )
+        m2i += 1
         if web_ctx:
             m2_steps.append(
                 make_trace_step(
@@ -3111,84 +3206,6 @@ async def openai_chat_completions(
         .all()
     )
 
-    # Si aucune chaîne n'existe encore, l'Orchestrateur crée automatiquement une chaîne adaptée à la demande !
-    if not chains and not _is_small_talk(prompt):
-        tpl = match_enterprise_template(prompt) or next(
-            (t for t in ENTERPRISE_CHAIN_TEMPLATES if t["key"] == "support-rag"),
-            ENTERPRISE_CHAIN_TEMPLATES[0],
-        )
-        ollama_conn = (
-            db.query(Connector)
-            .filter(Connector.tenant_id == key_obj.tenant_id, Connector.connector_type == "ollama")
-            .first()
-        )
-        auto_nodes = []
-        auto_edges = []
-        prev_id: Optional[str] = None
-        x_pos = 80
-        for a_label, a_type, a_role, a_prompt, a_temp in tpl["agents"]:
-            nid = f"ag-{uuid.uuid4().hex[:6]}"
-            auto_nodes.append({
-                "id": nid,
-                "type": "agentNode",
-                "position": {"x": x_pos, "y": 140},
-                "data": {
-                    "label": a_label,
-                    "node_type": a_type,
-                    "role": a_role,
-                    "system_prompt": a_prompt,
-                    "connector_id": ollama_conn.id if ollama_conn else "",
-                    "connector_type": "ollama",
-                    "connector_name": ollama_conn.name if ollama_conn else "Ollama local",
-                    "model": tpl["preferred_model"],
-                    "temperature": a_temp,
-                    "max_context": 16384,
-                    "timeout_sec": 45,
-                    "status": "operational",
-                    "metrics": {"ttft_ms": 180, "tokens_per_sec": 42.0, "tokens_total": 0, "success_rate": 100.0, "executions": 0},
-                },
-            })
-            if prev_id:
-                auto_edges.append({
-                    "id": f"e-{uuid.uuid4().hex[:6]}",
-                    "source": prev_id,
-                    "target": nid,
-                    "animated": True,
-                    "data": {"status": "ok"},
-                })
-            prev_id = nid
-            x_pos += 260
-
-        auto_chain = AgentChain(
-            id=f"chain-{uuid.uuid4().hex[:8]}",
-            tenant_id=key_obj.tenant_id,
-            name=tpl["name"],
-            category=tpl["pole"],
-            description=f"Auto-créée par l'Orchestrateur suite à un appel API ({tpl['description']})",
-            status="operational",
-            version=1,
-            nodes=auto_nodes,
-            edges=auto_edges,
-            avg_latency_ms=180,
-        )
-        db.add(auto_chain)
-        db.commit()
-        db.refresh(auto_chain)
-        chains = [auto_chain]
-        log_audit(
-            db,
-            f"api:{key_obj.label}",
-            "CHAIN_AUTO_CREATED",
-            "chain",
-            auto_chain.id,
-            key_obj.tenant_id,
-            detail=f"Auto-création par l'Orchestrateur : {auto_chain.name}",
-        )
-        await ws_manager.broadcast_tenant(
-            key_obj.tenant_id,
-            {"type": "chain_updated", "chain_id": auto_chain.id, "version": 1, "status": "operational"},
-        )
-
     target_chain: Optional[AgentChain] = None
     if payload.model and chains:
         req_m = payload.model.strip().lower()
@@ -3294,6 +3311,7 @@ async def openai_chat_completions(
     elif matched_chain is None and target_chain is not None and not payload.stream:
         matched_chain = target_chain
 
+    dynamic_res: Optional[Dict[str, Any]] = None
     if matched_chain is not None:
         boss_ref_ch = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
         dispatched_chain_prompt = await correct_prompt_for_dispatch(
@@ -3345,6 +3363,33 @@ async def openai_chat_completions(
             else matched_chain.id
         )
         ok_status = result.get("run_status") == "completed"
+        if payload.stream:
+            return _sse_single_response(
+                content=content,
+                model_id=used_model,
+                prompt_tokens=max(1, total_tokens // 3),
+                completion_tokens=max(1, total_tokens - (total_tokens // 3)),
+            )
+    elif boss_decision is not None and boss_decision.get("target") == "chain":
+        # Mode tableau n8n autonome : l'Orchestrateur génère dynamiquement la colonne d'agents selon le PC
+        client_sys_dyn = _extract_client_system_context(normalized_msgs) if not is_meta_task else ""
+        dyn_plan = await build_dynamic_agent_plan(
+            prompt=prompt,
+            tier_id=active_tier_id,
+            boss_decision=boss_decision,
+        )
+        dynamic_res = await execute_dynamic_plan(
+            plan=dyn_plan,
+            user_input=prompt,
+            rag_ctx=rag_ctx,
+            client_sys_ctx=client_sys_dyn,
+            max_tokens=eff_max_tokens,
+            live_trace_id=sync_live_tid,
+        )
+        content = dynamic_res.get("final_output") or ""
+        total_tokens = int(dynamic_res.get("total_tokens") or 0)
+        used_model = f"boss:{boss_decision['boss_model']}->dynamic-plan"
+        ok_status = dynamic_res.get("run_status") == "completed"
         if payload.stream:
             return _sse_single_response(
                 content=content,
@@ -3533,7 +3578,20 @@ async def openai_chat_completions(
         latency_ms=latency_ms,
         detail=f"Appel /v1/chat/completions → {used_model} ({total_tokens} tokens)",
     )
-    if matched_chain is not None:
+    if dynamic_res is not None:
+        finish_live_trace(
+            db,
+            sync_live_tid,
+            final_output=content,
+            steps=dynamic_res.get("steps") or [],
+            chain_id="dynamic-plan",
+            chain_name=f"Autonome : {dynamic_res.get('plan_title') or 'Plan'}",
+            route_type="dynamic_plan",
+            status="completed" if ok_status else "failed",
+            total_latency_ms=latency_ms,
+            total_tokens=total_tokens,
+        )
+    elif matched_chain is not None:
         m3_steps = build_steps_from_chain_result(
             user_input=prompt,
             chain_result=result,
@@ -3555,21 +3613,25 @@ async def openai_chat_completions(
     elif not is_meta_task:
         m3_direct_steps: List[Dict[str, Any]] = []
         d_i = 0
-        if boss_decision:
-            m3_direct_steps.append(
-                make_trace_step(
-                    index=d_i,
-                    node_id="boss-router",
-                    label="Boss Orchestrateur",
-                    role="boss",
-                    model=str(boss_decision.get("boss_model") or used_model),
-                    latency_ms=int(boss_decision.get("routing_ms") or 0),
-                    input_message=prompt,
-                    output_message=f"Traitement direct ({used_model})\nMotif : {boss_decision.get('reason') or 'direct'}",
-                    handoff_label="→ Réponse directe",
-                )
+        # Toujours placer l'Orchestrateur en étape 0 (avant RAG et modèle) pour un graphe cohérent
+        m3_direct_steps.append(
+            make_trace_step(
+                index=d_i,
+                node_id="boss-router",
+                label="Boss Orchestrateur",
+                role="boss",
+                model=str((boss_decision.get("boss_model") if boss_decision else None) or used_model),
+                latency_ms=int(boss_decision.get("routing_ms") or 0) if boss_decision else 0,
+                input_message=prompt,
+                output_message=(
+                    f"Traitement direct ({used_model})\nMotif : {boss_decision.get('reason') or 'direct'}"
+                    if boss_decision
+                    else f"Point d'entrée Nexus → {used_model} (appel direct)"
+                ),
+                handoff_label="→ Salle d'archives (RAG)" if rag_ctx else "→ Réponse directe",
             )
-            d_i += 1
+        )
+        d_i += 1
         if rag_ctx:
             m3_direct_steps.append(
                 make_trace_step(
@@ -3634,14 +3696,34 @@ async def openai_chat_completions(
         },
     }
     if boss_decision:
-        resp_final["nexus_orchestration"] = {
+        orch_payload: Dict[str, Any] = {
             "boss_model": boss_decision["boss_model"],
-            "routed_to": "chain" if matched_chain is not None else "direct",
-            "chain_id": matched_chain.id if matched_chain is not None else None,
+            "routed_to": "chain" if (matched_chain is not None or dynamic_res is not None) else "direct",
+            "chain_id": (
+                matched_chain.id
+                if matched_chain is not None
+                else ("dynamic-plan" if dynamic_res is not None else None)
+            ),
             "routing_ms": boss_decision["routing_ms"],
             "reason": boss_decision.get("reason", ""),
             "tier": active_tier_id,
         }
+        if dynamic_res is not None:
+            orch_payload["plan"] = {
+                "brief": (dynamic_res.get("plan") or {}).get("brief"),
+                "steps": [
+                    {
+                        "agent_key": s.get("agent_key"),
+                        "label": s.get("label"),
+                        "model": s.get("model"),
+                        "objective": s.get("objective"),
+                        "next_agent": s.get("next_agent"),
+                        "status": s.get("status"),
+                    }
+                    for s in ((dynamic_res.get("plan") or {}).get("steps") or [])
+                ],
+            }
+        resp_final["nexus_orchestration"] = orch_payload
     return resp_final
 
 

@@ -597,6 +597,24 @@ def ensure_ollama_installed() -> Optional[str]:
     return ollama_bin
 
 
+def _detect_nvidia_compute_cap() -> Optional[float]:
+    """Retourne la compute capability NVIDIA (ex. 7.5 pour Tesla T4, 8.9 pour L4) ou None."""
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out:
+            return float(out.splitlines()[0].strip())
+    except Exception:
+        return None
+    return None
+
+
 def ensure_ollama_running(max_models: int, num_parallel: int = 2, auto_install: bool = True) -> bool:
     """Installe (si besoin) et démarre Ollama en arrière-plan avec un profil mémoire adapté."""
     ollama_bin = ensure_ollama_installed() if auto_install else _find_ollama_bin()
@@ -610,6 +628,13 @@ def ensure_ollama_running(max_models: int, num_parallel: int = 2, auto_install: 
         pass
 
     env = os.environ.copy()
+    # Sur GPU NVIDIA pré-Ampere (ex. Tesla T4 / RTX 20xx sm_75) avec pilote CUDA 13+,
+    # Ollama >= 0.40 sélectionne cuda_v13 qui manque de cubins sm_75 natifs et bloque au warmup.
+    if platform.system() == "Linux" and not env.get("OLLAMA_LLM_LIBRARY"):
+        cc = _detect_nvidia_compute_cap()
+        if cc is not None and cc < 8.0 and Path("/usr/local/lib/ollama/cuda_v12").is_dir():
+            env["OLLAMA_LLM_LIBRARY"] = "cuda_v12"
+            print(f"[Nexus] GPU compute {cc:.1f} (< 8.0) détecté → sélection automatique OLLAMA_LLM_LIBRARY=cuda_v12")
     env.setdefault("OLLAMA_FLASH_ATTENTION", "1")
     env.setdefault("OLLAMA_KV_CACHE_TYPE", "q8_0")
     env.setdefault("OLLAMA_CONTEXT_LENGTH", "32768")

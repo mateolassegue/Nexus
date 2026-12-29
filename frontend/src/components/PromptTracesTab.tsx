@@ -80,6 +80,11 @@ function formatDuration(ms: number): string {
 
 function routeTypeMeta(routeType: string): { label: string; cls: string } {
   switch (routeType) {
+    case 'dynamic_plan':
+      return {
+        label: 'Tableau Autonome',
+        cls: 'border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300',
+      };
     case 'multi_agent_chain':
       return {
         label: 'Chaîne Multi-Agents',

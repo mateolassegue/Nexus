@@ -3,12 +3,13 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeft,
-  ArrowRight,
   BarChart3,
   Check,
   Download,
   Eraser,
+  GitBranch,
   Package,
+  Search,
   Send,
   X,
   XCircle,
@@ -36,6 +37,7 @@ import {
 } from '../types';
 import { ActiveAgentAvatar, PixelAgentSprite, PixelClusterHQ } from '../components/PixelClusterHQ';
 import { ArchivesModal } from '../components/ArchivesModal';
+import { PromptTraceEntry, PromptTracesTab } from '../components/PromptTracesTab';
 import { formatCompactTokens, formatNumber, formatTimeFr } from '../lib/format';
 
 type MetricModalKind = 'none' | 'latency' | 'tokens' | 'tps' | 'load' | 'power' | 'memory';
@@ -260,6 +262,8 @@ export const CockpitPage: React.FC = () => {
   };
   const [metricModal, setMetricModal] = useState<MetricModalKind>('none');
   const [liveHistory, setLiveHistory] = useState<LiveMetricSample[]>([]);
+  const [promptTraces, setPromptTraces] = useState<PromptTraceEntry[]>([]);
+  const [traceSearch, setTraceSearch] = useState('');
 
   const [chatInput, setChatInput] = useState('');
   const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
@@ -294,15 +298,17 @@ export const CockpitPage: React.FC = () => {
   }, []);
 
   const loadData = useCallback(async () => {
-    const [cl, chList, dash] = await Promise.all([
+    const [cl, chList, dash, traces] = await Promise.all([
       apiFetch<ClusterStatus>('/api/cluster/status'),
       apiFetch<AgentChain[]>(withTenantParam('/api/chains', effTenant)),
       apiFetch<DashboardData>(withTenantParam('/api/tenants/current/dashboard', effTenant)),
+      apiFetch<PromptTraceEntry[]>(withTenantParam('/api/rag/prompt-traces?limit=40', effTenant)).catch(() => [] as PromptTraceEntry[]),
     ]);
     setCluster(cl);
     pushSample(cl);
     setChains(chList);
     setDashMetrics(dash);
+    setPromptTraces(traces);
     setActiveChainId((prev) => {
       if (prev && chList.some((c) => c.id === prev)) return prev;
       const op = chList.find((c) => c.status === 'operational');
@@ -340,6 +346,21 @@ export const CockpitPage: React.FC = () => {
     }, 6000);
     return () => clearInterval(poll);
   }, [loadData, pushSample, effTenant]);
+
+  // Rafraîchissement live du log des graphes (2s pendant une exécution, 4s au repos)
+  const hasRunningTrace = useMemo(
+    () => promptTraces.some((t) => t.status === 'running') || cluster?.nexus_activity?.state === 'active',
+    [promptTraces, cluster?.nexus_activity?.state],
+  );
+  useEffect(() => {
+    const refreshTraces = () => {
+      apiFetch<PromptTraceEntry[]>(withTenantParam('/api/rag/prompt-traces?limit=40', effTenant))
+        .then((list) => setPromptTraces(list))
+        .catch(() => {});
+    };
+    const timer = setInterval(refreshTraces, hasRunningTrace ? 2000 : 4000);
+    return () => clearInterval(timer);
+  }, [effTenant, hasRunningTrace]);
 
   useEffect(() => {
     if (activeChainId) loadChefHistory(activeChainId);
@@ -1049,216 +1070,47 @@ export const CockpitPage: React.FC = () => {
             />
           </section>
 
-          {/* Chaînes d'agents : div déroulant interne (grands avatars, sans sous-titres, sans liste déroulante) */}
-          <section className="flex min-h-0 flex-1 flex-col gap-3 rounded-lg border border-outline-variant bg-surface-container-lowest p-4">
-            <div className="flex shrink-0 items-center justify-between gap-2">
-              <h2 className="font-headline text-headline-md text-on-surface">Chaînes d’agents</h2>
+          {/* Log des graphes d'exécution en direct (remplace la zone Chaînes d'agents) */}
+          <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-outline-variant bg-surface-container-lowest">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-outline-variant bg-surface-container-low/50 px-4 py-2.5">
               <div className="flex items-center gap-2">
-                <span className="font-mono text-xs text-secondary">{chains.length} pipeline(s)</span>
+                <GitBranch className="h-4 w-4 text-primary" />
+                <h2 className="font-headline text-headline-md text-on-surface">
+                  Log des graphes d&apos;exécution
+                </h2>
+                <span className="rounded bg-surface-container-high px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-on-surface-variant">
+                  {promptTraces.length}
+                </span>
+                {hasRunningTrace && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/15 px-2 py-0.5 text-[10px] font-semibold text-primary">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-primary" />
+                    En direct
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-on-surface-variant" />
+                  <input
+                    type="text"
+                    value={traceSearch}
+                    onChange={(e) => setTraceSearch(e.target.value)}
+                    placeholder="Filtrer prompt, agent, modèle..."
+                    className="h-7 w-44 rounded-md border border-outline-variant bg-surface-container-lowest pl-7 pr-2 text-[11px] text-on-surface placeholder:text-on-surface-variant focus:border-primary focus:outline-none sm:w-56"
+                  />
+                </div>
                 <button
                   type="button"
                   onClick={openCatalogModal}
                   className="inline-flex h-7 items-center gap-1 rounded-md border border-primary/40 bg-primary/10 px-2.5 text-[11px] font-semibold text-primary transition hover:bg-primary hover:text-on-primary"
                 >
-                  + Ajouter
+                  + Catalogue
                 </button>
               </div>
             </div>
 
-            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1">
-              {chains.length === 0 && (
-                <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-outline-variant bg-surface-container-low/60 p-6 text-center">
-                  <div className="text-xs font-semibold text-on-surface">
-                    {needsOrchestrator
-                      ? "Aucune IA ni chaîne d'agents configurée"
-                      : "Aucune chaîne d'agents créée pour le moment"}
-                  </div>
-                  <p className="max-w-md text-[11px] leading-relaxed text-on-surface-variant">
-                    {needsOrchestrator
-                      ? "L'analyse de votre machine est terminée. Validez l'IA Orchestrateur recommandée dans le panneau de gauche pour démarrer."
-                      : `Votre Orchestrateur (${onboarding?.configured_orchestrator || 'actif'}) est prêt : décrivez ce que vous voulez faire à gauche ou ouvrez le catalogue (+ Ajouter).`}
-                  </p>
-                </div>
-              )}
-              {chains.map((chain) => {
-                const isDown = chain.status === 'down';
-                const isSelectedChain = chain.id === activeChainId;
-                const missingInChain = Array.from(
-                  new Set(
-                    chain.nodes
-                      .filter((n) => isNodeModelMissing(n))
-                      .map((n) => (n.data.model || '').trim())
-                      .filter(Boolean),
-                  ),
-                );
-                const pullingInChain = missingInChain
-                  .map((m) => findActivePull(m))
-                  .filter((p): p is NonNullable<typeof p> => Boolean(p));
-                const notInstalledCount = missingInChain.filter((m) => !findActivePull(m)).length;
-                return (
-                  <div
-                    key={chain.id}
-                    onClick={() => {
-                      setActiveChainId(chain.id);
-                      setSelectedModelId(null);
-                      setSelectedChainNode(null);
-                      setInspectedChainId(chain.id);
-                    }}
-                    className={`cursor-pointer rounded-md border p-3 transition ${
-                      isDown
-                        ? 'border-error/60 bg-error-container/15'
-                        : notInstalledCount > 0
-                          ? 'border-amber-500/60 bg-amber-500/5 hover:border-amber-400'
-                          : isSelectedChain
-                            ? 'border-primary/70 bg-surface-container-low'
-                            : 'border-outline-variant bg-surface-container-low hover:border-outline'
-                    }`}
-                  >
-                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-label text-xs font-semibold text-on-surface">
-                          {chain.name}
-                        </span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                            isDown
-                              ? 'bg-error-container text-on-error-container'
-                              : chain.status === 'degraded'
-                                ? 'bg-tertiary-container text-on-tertiary-container'
-                                : notInstalledCount > 0
-                                  ? 'bg-amber-500/20 text-amber-400'
-                                  : 'bg-success-container text-on-success-container'
-                          }`}
-                        >
-                          {isDown
-                            ? 'EN PANNE'
-                            : chain.status === 'degraded'
-                              ? 'LENT'
-                              : notInstalledCount > 0
-                                ? 'MODÈLE MANQUANT'
-                                : 'OPÉRATIONNEL'}
-                        </span>
-                        {pullingInChain.length > 0 && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-primary">
-                            <Download className="h-3 w-3 animate-bounce" />
-                            Téléchargement ({Math.round(pullingInChain[0].percent)} %)
-                          </span>
-                        )}
-                        {notInstalledCount > 0 && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-400">
-                            <AlertTriangle className="h-3 w-3" />
-                            {notInstalledCount} non installé{notInstalledCount > 1 ? 's' : ''}
-                          </span>
-                        )}
-                      </div>
-                      <span className="font-mono text-[11px] tabular-nums text-on-surface-variant">
-                        v{chain.version} • {chain.avg_latency_ms} ms
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      {chain.nodes.map((node, idx) => {
-                        const nDown = node.data.status === 'down';
-                        const matching = findClusterModel(node.data.model);
-                        const activePull = !matching ? findActivePull(node.data.model) : undefined;
-                        const isModelMissing = isNodeModelMissing(node);
-                        const isModelLoaded = matching ? matching.active : false;
-                        const isModelResting = matching ? !matching.active : false;
-                        const agentMatch = activeAgents.find((a) => a.id === `${chain.id}-${node.id}`);
-                        const avatarSpec = agentMatch?.avatar || fallbackNodeAvatar(node.data.node_type);
-                        return (
-                          <React.Fragment key={node.id}>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setActiveChainId(chain.id);
-                                if (matching) {
-                                  setSelectedChainNode(null);
-                                  setSelectedModelId(matching.id);
-                                } else {
-                                  setSelectedModelId(null);
-                                  setSelectedChainNode(node);
-                                }
-                              }}
-                              title={
-                                isModelMissing
-                                  ? `Modèle ${node.data.model} non installé — cliquer pour installer`
-                                  : `Voir les statistiques de ${node.data.label}`
-                              }
-                              className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition ${
-                                selectedChainNode?.id === node.id || (matching && selectedModelId === matching.id)
-                                  ? 'border-primary ring-2 ring-primary/30 bg-primary-fixed/50'
-                                  : nDown
-                                    ? 'border-error bg-error-container/30 text-on-error-container'
-                                    : activePull
-                                      ? 'border-dashed border-primary bg-primary/10'
-                                      : isModelMissing
-                                        ? 'border-dashed border-amber-500/80 bg-amber-500/10 hover:border-amber-400'
-                                        : isModelLoaded
-                                          ? 'border-success/80 bg-primary-fixed/40 hover:bg-primary-fixed'
-                                          : isModelResting
-                                            ? 'border-dashed border-outline-variant bg-surface-container-lowest/70 opacity-75 hover:opacity-100 hover:border-primary'
-                                            : 'border-outline-variant bg-surface-container-lowest hover:border-secondary'
-                              }`}
-                            >
-                              <div className="relative flex h-11 w-11 shrink-0 items-center justify-center">
-                                <PixelAgentSprite avatar={avatarSpec} size={38} active={isModelLoaded} />
-                                {nDown ? (
-                                  <AlertTriangle className="absolute -right-1 -top-1 h-3.5 w-3.5 text-error" />
-                                ) : activePull ? (
-                                  <Download className="absolute -right-1 -top-1 h-3.5 w-3.5 animate-bounce text-primary" />
-                                ) : isModelMissing ? (
-                                  <AlertTriangle className="absolute -right-1 -top-1 h-3.5 w-3.5 text-amber-400" />
-                                ) : isModelLoaded ? (
-                                  <span className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full border-2 border-surface-container-lowest bg-success" />
-                                ) : isModelResting ? (
-                                  <span className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full border-2 border-surface-container-lowest bg-outline" />
-                                ) : null}
-                              </div>
-                              <div className="min-w-0">
-                                <div className="font-headline text-xs font-semibold text-on-surface">
-                                  {node.data.label}
-                                </div>
-                                {activePull ? (
-                                  <div className="mt-0.5 flex items-center gap-1 font-mono text-[10px] font-semibold text-primary">
-                                    <span className="truncate max-w-[120px]">{node.data.model}</span>
-                                    <span>• {Math.round(activePull.percent)}%</span>
-                                  </div>
-                                ) : isModelMissing ? (
-                                  <div className="mt-0.5 flex items-center gap-1.5">
-                                    <span className="truncate max-w-[110px] font-mono text-[10px] text-on-surface-variant">
-                                      {node.data.model}
-                                    </span>
-                                    <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-bold text-amber-400">
-                                      Non installé
-                                    </span>
-                                  </div>
-                                ) : null}
-                              </div>
-                            </button>
-                            {idx < chain.nodes.length - 1 && (
-                              <ArrowRight
-                                className={`h-4 w-4 shrink-0 ${
-                                  nDown
-                                    ? 'text-error'
-                                    : isModelMissing
-                                      ? 'text-amber-400'
-                                      : isModelLoaded
-                                        ? 'text-success'
-                                        : isModelResting
-                                          ? 'text-outline'
-                                          : 'text-secondary'
-                                }`}
-                              />
-                            )}
-                          </React.Fragment>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <PromptTracesTab traces={promptTraces} search={traceSearch} />
             </div>
           </section>
         </div>

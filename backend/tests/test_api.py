@@ -1526,6 +1526,61 @@ def test_orchestrator_spelling_protection_for_code_paths_and_urls():
     ) is False
 
 
+def test_dynamic_autonomous_planner_and_opencode_system_context():
+    """Vérifie le planificateur autonome (mode tableau n8n), la préservation head+tail du prompt système et le garde-fou cuda_v12."""
+    import asyncio
+    from app.routers.inbound_api import _extract_client_system_context
+    from app.services.boss_router import fast_pre_route
+    from app.services.dynamic_planner import (
+        _heuristic_steps_from_prompt,
+        _pick_runnable_model_for_agent,
+        format_plan_board_summary,
+    )
+
+    # 1. Préservation tête + fin d'un long system prompt client (OpenCode / Claude Code Working directory en fin de prompt)
+    long_sys = (
+        "HEADER_INSTRUCTIONS " + ("x" * 10000) + "\n<env>\nWorking directory: /content/nexus-ide-cli-test\n</env>"
+    )
+    extracted = _extract_client_system_context([{"role": "system", "content": long_sys}])
+    assert "HEADER_INSTRUCTIONS" in extracted
+    assert "Working directory: /content/nexus-ide-cli-test" in extracted
+
+    # 2. Routage autonome multi-agents même sans chaîne statique pré-créée (has_chains=False)
+    pre = fast_pre_route("Enchaîne en multi-agents : écris un script Python puis audite sa sécurité", has_tools=False, has_chains=False)
+    assert pre is not None and pre[0] == "chain"
+
+    # 3. Construction heuristique + adaptation matérielle aux modèles installés sur le PC
+    steps = _heuristic_steps_from_prompt("Écris une fonction Python SQL puis fais un audit sécurité OWASP")
+    assert len(steps) >= 2
+    assert steps[0]["agent"] == "agent-coder"
+    assert steps[1]["agent"] == "agent-auditor"
+
+    installed_only_boss = ["qwen3.5:4b", "bge-m3:latest"]
+    mdl, note = _pick_runnable_model_for_agent("agent-auditor", "T5", installed_only_boss, "qwen3.5:4b")
+    assert mdl == "qwen3.5:4b"
+    assert "Boss" in note or "adapté" in note
+
+    installed_with_coder = ["qwen3.5:4b", "qwen2.5-coder:14b", "bge-m3:latest"]
+    mdl2, _ = _pick_runnable_model_for_agent("agent-coder", "T5", installed_with_coder, "qwen3.5:4b")
+    assert mdl2 == "qwen2.5-coder:14b"
+
+    # 4. Résumé lisible du tableau autonome pour le log de graphe
+    summary = format_plan_board_summary({
+        "original_prompt": "ecris code et audit",
+        "brief": "Écris le code puis audite sa sécurité",
+        "tier": "T5",
+        "steps": [
+            {"index": 0, "label": "Agent Codeur", "model": "qwen2.5-coder:14b", "objective": "Coder", "next_label": "Auditeur Sécurité"},
+            {"index": 1, "label": "Auditeur Sécurité", "model": "qwen3.5:4b", "objective": "Auditer", "next_label": None},
+        ],
+    })
+    assert "Brief modifié par l'Orchestrateur" in summary
+    assert "Agent Codeur [qwen2.5-coder:14b]" in summary
+    assert "→  Auditeur Sécurité" in summary
+    assert "→  Réponse finale" in summary
+
+
+
 
 
 

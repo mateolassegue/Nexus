@@ -44,7 +44,7 @@ BOSS_ROUTING_SYSTEM_PROMPT = (
     "Routeur Nexus. Réponds UNIQUEMENT par JSON strict : {\"target\":\"<id>\"}.\n"
     "RÈGLES :\n"
     "1. `[Contexte IDE : outils disponibles = ...]` présent → \"agent-coder\".\n"
-    "2. Texte contenant « multi-agents » ou « enchaîne » → \"chain\" (jamais sinon).\n"
+    "2. Demande explicitement multi-étapes/multi-agents (ex. « enchaîne », « multi-agents ») OU combinant clairement 2 disciplines distinctes dans une même demande (ex. écrire un code PUIS faire un audit sécurité, ou analyser un contrat ET rédiger un email client) → \"chain\". Pour une tâche d'une seule discipline, choisis toujours l'agent spécialiste unique.\n"
     "3. Question sur documents internes/archives/procédures/fiches sans code à auditer → \"agent-rag-support\".\n"
     "CIBLES :\n"
     "- agent-coder : écrire/corriger/optimiser code (Python,TS,C/C++) ou outils IDE\n"
@@ -606,8 +606,8 @@ def fast_pre_route(
     """
     if has_tools:
         return "agent-coder", "fast-path:ide-tools"
-    if has_chains and _CHAIN_EXPLICIT_RE.search(prompt or ""):
-        return "chain", "fast-path:explicit-chain"
+    if _CHAIN_EXPLICIT_RE.search(prompt or ""):
+        return "chain", "fast-path:dynamic-multi-agent" if not has_chains else "fast-path:explicit-chain"
     if _WEB_REALTIME_RE.search(prompt or ""):
         return "agent-web-search", "fast-path:web-realtime"
     if _LOGIC_RIDDLE_RE.search(prompt or ""):
