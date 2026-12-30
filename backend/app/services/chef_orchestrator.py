@@ -17,6 +17,22 @@ from app.models import AgentChain, ChefProposal, Connector
 from app.services.ai_connector import chat_completion_optional
 
 
+_MODEL_TAG_RE = re.compile(r"\b([a-zA-Z0-9][a-zA-Z0-9_.-]{1,36}:[a-zA-Z0-9_.-]{1,24})\b")
+
+
+def _extract_model_names(text: str) -> List[str]:
+    """Extrait les noms de modèles Ollama (`nom:tag`) cités dans le texte."""
+    seen: List[str] = []
+    for m in _MODEL_TAG_RE.findall(text or ""):
+        low = m.lower()
+        # Ignore les heures type 14:30 ou ports 127.0.0.1:8000
+        if low.split(":", 1)[0].isdigit() or low.split(":", 1)[1].isdigit():
+            continue
+        if m not in seen:
+            seen.append(m)
+    return seen
+
+
 def _find_target_node(nodes: List[Dict[str, Any]], text: str) -> Optional[Dict[str, Any]]:
     lowered = text.lower()
     keywords = [
@@ -224,6 +240,63 @@ async def build_chef_proposal(
                             mode_used = "llm"
             except Exception:
                 pass
+
+    # 0.A Gestion des modèles Ollama (installation / suppression / assignation à un agent) avec validation web
+    explicit_models = _extract_model_names(user_message)
+    mentions_model_word = any(k in lowered for k in ["modèle", "modele", "model", "ollama", "gguf"])
+    mentions_chain_word = any(k in lowered for k in ["chaîn", "chain", "pipelin"])
+    has_install_verb = any(v in lowered for v in ["install", "télécharg", "telecharg", "pull", "ajout", "rajout", "mets", "met "])
+    has_uninstall_verb = any(v in lowered for v in ["suppr", "suprim", "désinstall", "desinstall", "effac", "retir", "enlev", "enlèv", "delet"])
+    has_assign_verb = any(v in lowered for v in ["assign", "affect", "attribu", "assoc", "branche", "relie"])
+
+    if explicit_models and has_assign_verb and "agent" in lowered:
+        chosen_model = explicit_models[0]
+        return {
+            "assistant_reply": (
+                f"Je propose d'assigner le modèle **{chosen_model}** à l'agent ciblé (avec installation automatique s'il est absent). "
+                "Clique sur **Valider** sur la page web pour appliquer."
+            ),
+            "action_type": "modify",
+            "mode_used": mode_used,
+            "diff_summary": [{"action": "assign_model", "node": "Agent", "detail": f"Assigner le modèle {chosen_model} à l'agent correspondant"}],
+            "before_snapshot": before_snapshot,
+            "after_snapshot": {
+                "workspace_op": True,
+                "assign_agent_model": {"agent_query": user_message, "model": chosen_model},
+            },
+        }
+
+    if explicit_models and (mentions_model_word or not mentions_chain_word):
+        if has_uninstall_verb and not has_install_verb:
+            return {
+                "assistant_reply": (
+                    f"Je suis prêt à désinstaller le(s) modèle(s) **{', '.join(explicit_models)}** d'Ollama pour libérer de l'espace disque. "
+                    "Clique sur **Valider** sur la page web pour confirmer la suppression."
+                ),
+                "action_type": "modify",
+                "mode_used": mode_used,
+                "diff_summary": [{"action": "delete_model", "node": m, "detail": f"Supprimer le modèle Ollama : {m}"} for m in explicit_models],
+                "before_snapshot": before_snapshot,
+                "after_snapshot": {
+                    "workspace_op": True,
+                    "delete_models": explicit_models,
+                },
+            }
+        if has_install_verb:
+            return {
+                "assistant_reply": (
+                    f"Je suis prêt à installer le(s) modèle(s) **{', '.join(explicit_models)}** dans Ollama (contrôle quota disque inclus). "
+                    "Clique sur **Valider** sur la page web pour lancer le téléchargement."
+                ),
+                "action_type": "modify",
+                "mode_used": mode_used,
+                "diff_summary": [{"action": "install_model", "node": m, "detail": f"Installer le modèle Ollama : {m}"} for m in explicit_models],
+                "before_snapshot": before_snapshot,
+                "after_snapshot": {
+                    "workspace_op": True,
+                    "install_models": explicit_models,
+                },
+            }
 
     # 0. Gestion globale des chaînes — comprend aussi le langage naturel d'un utilisateur non technique
     has_delete_verb = any(

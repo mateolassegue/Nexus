@@ -20,7 +20,7 @@ from app.data.ecosystem_presets import ECOSYSTEM_AGENTS, get_ecosystem_agent, re
 from app.data.enterprise_library import ENTERPRISE_CHAIN_TEMPLATES, match_enterprise_template
 from app.database import SessionLocal, get_db
 from app.models import AgentChain, Connector, InboundApiKey, LearnedRoutine, TelemetryEvent, Tenant, User
-from app.routers.chef import _bg_activate_chain_models
+from app.routers.chef import _bg_activate_chain_models, create_pending_web_proposal_from_chat
 from app.security import (
     decrypt_secret,
     encrypt_secret,
@@ -35,10 +35,12 @@ from app.services.boss_router import (
     model_fits_vram_with_context,
     needs_exclusive_vram_relay,
     route_request_via_boss,
+    translate_output_from_english_via_boss,
     unload_ollama_model_quiet,
     vram_coordinator,
 )
 from app.services.chain_runner import execute_chain_real
+from app.services.chef_orchestrator import build_chef_proposal
 from app.services.dynamic_planner import build_dynamic_agent_plan, execute_dynamic_plan
 from app.services.local_rag import search_tenant_documents
 from app.services.routine_memory import (
@@ -1693,6 +1695,11 @@ def _live_orchestrated_sse_response(
                         steps=[],
                     )
                 boss_ref = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
+                dispatched_sse_prompt = await correct_prompt_for_dispatch(
+                    prompt,
+                    boss_decision=boss_decision,
+                    boss_model=boss_ref,
+                )
 
                 async def _run_chain_bg() -> Dict[str, Any]:
                     with SessionLocal() as sdb:
@@ -1703,7 +1710,7 @@ def _live_orchestrated_sse_response(
                             return await execute_chain_real(
                                 db=sdb,
                                 chain=ch_obj,
-                                user_input=prompt,
+                                user_input=dispatched_sse_prompt,
                                 max_tokens=eff_max_tokens,
                                 live_trace_id=live_tid,
                             )
@@ -1723,7 +1730,12 @@ def _live_orchestrated_sse_response(
                     ch_task.cancel()
                     raise
 
-                out_txt = res_ch.get("final_output") or ""
+                raw_out_txt = res_ch.get("final_output") or ""
+                out_txt = await translate_output_from_english_via_boss(
+                    raw_out_txt,
+                    prompt,
+                    boss_model=boss_ref,
+                )
                 tot_tok = int(res_ch.get("total_tokens") or 0)
                 ch_latency_ms = int((time.perf_counter() - t0) * 1000)
                 with SessionLocal() as sdb:
@@ -2157,6 +2169,68 @@ async def _handle_chat_completions(
     is_meta_task = _is_webui_meta_task(prompt) or _is_webui_meta_task(raw_prompt)
     if is_meta_task:
         eff_max_tokens = min(eff_max_tokens, 160)
+
+    # --- ORCHESTRATEUR UNIFIÉ : gestion modèles (install/delete/assign) & chaînes avec validation web ---
+    low_p = prompt.lower().strip()
+    is_admin_action_req = (
+        not is_meta_task
+        and not has_tool_results
+        and not has_tools
+        and (
+            (
+                any(k in low_p for k in ["modèle", "modele", "model", "ollama", "chaîn", "chain", "agent"])
+                and any(v in low_p for v in ["install", "télécharg", "telecharg", "pull", "suppr", "suprim", "désinstall", "desinstall", "crée", "cree", "créer", "creer", "assign", "affect", "attribu"])
+            )
+            or any(p in low_p for p in ["organiser mon entreprise", "automatiser mon entreprise", "que sais-tu faire", "qu'est-ce que tu sais faire"])
+        )
+    )
+    if is_admin_action_req:
+        first_ch = (
+            db.query(AgentChain)
+            .filter(AgentChain.tenant_id == key_obj.tenant_id)
+            .order_by(AgentChain.created_at.asc())
+            .first()
+        )
+        target_ch_for_prop = first_ch or AgentChain(
+            id="workspace",
+            tenant_id=key_obj.tenant_id,
+            name="Espace de travail (0 chaîne)",
+            category="Général",
+            status="operational",
+            nodes=[],
+            edges=[],
+            version=1,
+            avg_latency_ms=0,
+        )
+        prop_res = await build_chef_proposal(db, target_ch_for_prop, prompt, use_llm=False)
+        if prop_res.get("action_type") == "modify" and prop_res.get("after_snapshot"):
+            created_prop = await create_pending_web_proposal_from_chat(
+                db,
+                key_obj.tenant_id,
+                key_obj.label,
+                prompt,
+                prop_res,
+            )
+            reply_txt = f"{created_prop.assistant_reply}\n\n_(ID proposition : `{created_prop.id}` — en attente de validation sur la page web Nexus)_"
+            if payload.stream:
+                return _sse_single_response(
+                    content=reply_txt,
+                    model_id=get_configured_orchestrator() or "nexus-orchestrator",
+                    prompt_tokens=max(1, len(prompt) // 4),
+                    completion_tokens=max(1, len(reply_txt) // 4),
+                )
+            return {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": get_configured_orchestrator() or "nexus-orchestrator",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_txt}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": max(1, len(prompt) // 4),
+                    "completion_tokens": max(1, len(reply_txt) // 4),
+                    "total_tokens": max(2, (len(prompt) + len(reply_txt)) // 4),
+                },
+            }
 
     # --- MODE STREAMING LIVE ORCHESTRÉ (Open WebUI / clients SSE) ---
     # Retourne immédiatement un flux SSE (< 20 ms) qui informe l'utilisateur en direct dans
@@ -3586,7 +3660,12 @@ async def _handle_chat_completions(
                 max_tokens=eff_max_tokens,
                 live_trace_id=sync_live_tid,
             )
-        content = result.get("final_output") or ""
+        raw_chain_out = result.get("final_output") or ""
+        content = await translate_output_from_english_via_boss(
+            raw_chain_out,
+            prompt,
+            boss_model=boss_ref_ch,
+        )
         total_tokens = int(result.get("total_tokens") or 0)
         used_model = (
             f"boss:{boss_decision['boss_model']}->{matched_chain.id}"
@@ -3604,21 +3683,32 @@ async def _handle_chat_completions(
     elif boss_decision is not None and boss_decision.get("target") == "chain":
         # Mode tableau n8n autonome : l'Orchestrateur génère dynamiquement la colonne d'agents + outils ciblés
         client_sys_dyn = _extract_client_system_context(normalized_msgs) if not is_meta_task else ""
+        boss_ref_dyn = (boss_decision.get("boss_model") if boss_decision else None) or (get_configured_orchestrator() or "").strip()
+        dispatched_dyn_prompt = await correct_prompt_for_dispatch(
+            prompt,
+            boss_decision=boss_decision,
+            boss_model=boss_ref_dyn,
+        )
         dyn_plan = await build_dynamic_agent_plan(
-            prompt=prompt,
+            prompt=dispatched_dyn_prompt,
             tier_id=active_tier_id,
             boss_decision=boss_decision,
             routine_match=routine_match,
         )
         dynamic_res = await execute_dynamic_plan(
             plan=dyn_plan,
-            user_input=prompt,
+            user_input=dispatched_dyn_prompt,
             tenant=tenant,
             client_sys_ctx=client_sys_dyn,
             max_tokens=eff_max_tokens,
             live_trace_id=sync_live_tid,
         )
-        content = dynamic_res.get("final_output") or ""
+        raw_dyn_out = dynamic_res.get("final_output") or ""
+        content = await translate_output_from_english_via_boss(
+            raw_dyn_out,
+            prompt,
+            boss_model=boss_ref_dyn,
+        )
         total_tokens = int(dynamic_res.get("total_tokens") or 0)
         used_model = f"boss:{boss_decision['boss_model']}->dynamic-plan"
         ok_status = dynamic_res.get("run_status") == "completed"

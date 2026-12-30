@@ -213,8 +213,8 @@ async def execute_chain_real(
                 )
                 rag_context_text = snippets
                 context_text = (
-                    f"Question / Entrée :\n{user_input}\n\n"
-                    f"Extraits documentaires privés (collection {rag_res['collection']}) :\n{snippets}"
+                    f"User request:\n{user_input}\n\n"
+                    f"Private document excerpts (collection {rag_res['collection']}):\n{snippets}"
                     if snippets
                     else user_input
                 )
@@ -350,12 +350,13 @@ async def execute_chain_real(
         if conn.is_simulated or "mock" in effective_base_url.lower() or "10.0." in effective_base_url:
             effective_base_url = "http://127.0.0.1:11434/v1"
         system_prompt = (
-            (d.get("system_prompt") or f"Tu es le bloc « {label} ». Réponds de façon concise et factuelle en français.")
-            + "\nRègles absolues :\n"
-            "1. Adapte ta longueur à la question (1 à 3 phrases si la question est simple).\n"
-            "2. Si la question est un calcul, une tâche de rédaction, un résumé ou du code, réponds directement sans exiger qu'elle soit dans les documents RAG.\n"
-            "3. Pour les faits spécifiques sur un client ou une entreprise, utilise uniquement les documents RAG fournis ; s'ils sont absents, dis simplement que tu n'as pas l'information.\n"
-            "4. Ne révèle jamais de clés API ni de secrets."
+            (d.get("system_prompt") or f"You are specialist agent '{label}'.")
+            + "\nSTRICT INTRA-AGENT RULES:\n"
+            "1. Always reply in clear, concise, factual English (the Orchestrator handles final translation for the user).\n"
+            "2. Match response length to the task (1 to 3 sentences for simple tasks).\n"
+            "3. For calculations, writing, summaries, or code, answer directly without requiring RAG documents.\n"
+            "4. For company- or client-specific facts, use only the provided RAG excerpts; if absent, state that the information is missing.\n"
+            "5. Never reveal API keys or secrets."
         )
         temperature = float(d.get("temperature", 0.2) or 0.2)
         timeout_sec = max(float(d.get("timeout_sec", 60) or 60), 360.0)
@@ -367,11 +368,11 @@ async def execute_chain_real(
             headers["Authorization"] = f"Bearer {api_key}"
 
         user_payload_content = (
-            f"Demande initiale de l'utilisateur :\n{user_input}\n\n"
-            f"Extraits sources RAG :\n{rag_context_text}\n\n"
-            f"Brouillon à vérifier :\n{context_text}\n\n"
-            "Consigne : vérifie l'exactitude par rapport aux sources RAG, corrige toute erreur ou hallucination, "
-            "et réponds directement à l'utilisateur de façon claire et concise (sans afficher de checklist interne)."
+            f"Original request:\n{user_input}\n\n"
+            f"RAG source excerpts:\n{rag_context_text}\n\n"
+            f"Draft to verify:\n{context_text}\n\n"
+            "Instruction: verify accuracy against the RAG sources, fix any error or hallucination, "
+            "and output the clean, concise English result directly (do not display an internal checklist)."
             if (ntype == "tool" and rag_context_text)
             else context_text
         )

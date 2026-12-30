@@ -107,6 +107,8 @@ export const Factory3DClusterHQ: React.FC<Factory3DClusterHQProps> = ({
       vramTotalGb: vramTotalGb > 0 ? vramTotalGb : 16,
       vramFreeGb,
       gpuShort: gpuName || 'GPU Local',
+      storageUsedGb: typeof storageUsedGb === 'number' ? storageUsedGb : null,
+      storageTotalGb: typeof storageTotalGb === 'number' ? storageTotalGb : null,
       storageUsedStr:
         typeof storageUsedGb === 'number' ? `${storageUsedGb.toFixed(1)} Go` : '—',
       storageQuotaStr:

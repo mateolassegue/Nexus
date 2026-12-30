@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -161,12 +161,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newKeyLabel, setNewKeyLabel] = useState('');
   const [creatingKey, setCreatingKey] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
-  const [apiTestKey, setApiTestKey] = useState('');
-  const [apiTestInput, setApiTestInput] = useState('');
-  const [apiTestBusy, setApiTestBusy] = useState(false);
-  const [apiTestMessages, setApiTestMessages] = useState<
-    Array<{ role: 'user' | 'assistant'; content: string; meta?: string }>
-  >([]);
   const [chainsList, setChainsList] = useState<ChainSummary[]>([]);
   const [agentPrompt, setAgentPrompt] = useState('');
   const [agentBusy, setAgentBusy] = useState(false);
@@ -185,7 +179,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [policyDirty, setPolicyDirty] = useState(false);
   const [tunnelBusy, setTunnelBusy] = useState(false);
   const [tunnelError, setTunnelError] = useState<string | null>(null);
-  const apiChatEndRef = useRef<HTMLDivElement>(null);
 
   const handleToggleTunnel = async (action: 'start' | 'stop') => {
     setTunnelBusy(true);
@@ -200,10 +193,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTunnelBusy(false);
     }
   };
-
-  useEffect(() => {
-    apiChatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [apiTestMessages, apiTestBusy]);
 
   useEffect(() => {
     applyPrefsToDom(prefs);
@@ -298,9 +287,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           body: JSON.stringify({ label, scope: 'Chaînes + Orchestrateur' }),
         },
       );
-      if (created.api_key) {
-        setApiTestKey(created.api_key);
-      }
       setInboundKeys((prev) => [created, ...prev.filter((k) => k.id !== created.id)]);
       setNewKeyLabel('');
     } catch (err) {
@@ -316,64 +302,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setInboundKeys((prev) => prev.filter((k) => k.id !== id));
     } catch {
       // ignore
-    }
-  };
-
-  const handleApiTestSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const prompt = apiTestInput.trim();
-    const key = apiTestKey.trim();
-    if (!prompt || !key || apiTestBusy) return;
-    const nextHistory = [
-      ...apiTestMessages.map((m) => ({ role: m.role, content: m.content })),
-      { role: 'user' as const, content: prompt },
-    ];
-    setApiTestMessages((prev) => [...prev, { role: 'user', content: prompt }]);
-    setApiTestInput('');
-    setApiTestBusy(true);
-    const t0 = performance.now();
-    try {
-      const resp = await fetch('/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${key}`,
-        },
-        body: JSON.stringify({
-          messages: nextHistory,
-        }),
-      });
-      const elapsed = Math.round(performance.now() - t0);
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        setApiTestMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: `Erreur HTTP ${resp.status} : ${err.detail || resp.statusText}`,
-            meta: `${elapsed} ms`,
-          },
-        ]);
-      } else {
-        const data = await resp.json();
-        const reply = data?.choices?.[0]?.message?.content || '(Réponse vide)';
-        const tokens = data?.usage?.total_tokens ?? 0;
-        setApiTestMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: reply,
-            meta: `${data.model || 'nexus'} · ${tokens} tok · ${elapsed} ms`,
-          },
-        ]);
-      }
-    } catch {
-      setApiTestMessages((prev) => [
-        ...prev,
-        { role: 'assistant', content: "Impossible de joindre /v1/chat/completions." },
-      ]);
-    } finally {
-      setApiTestBusy(false);
     }
   };
 
@@ -1304,7 +1232,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {/* Config prête à copier pour VS Code (Continue.dev / Cline / Roo Code / Copilot BYOK) */}
                         {(() => {
                           const bestApiUrl = publicApiUrl || lanApiUrl;
-                          const keyPlaceholder = apiTestKey.trim() || 'nx_live_VOTRE_CLE';
+                          const keyPlaceholder = inboundKeys[0]?.api_key || 'nx_live_VOTRE_CLE';
                           const continueYaml = `name: Nexus Local\nversion: 1.0.0\nschema: v1\nmodels:\n  - name: Nexus (Chat & Agents)\n    provider: openai\n    model: nexus\n    apiBase: ${bestApiUrl}\n    apiKey: ${keyPlaceholder}\n    roles:\n      - chat\n      - edit\n      - apply\n  - name: Nexus Autocomplete\n    provider: openai\n    model: nexus\n    apiBase: ${bestApiUrl}\n    apiKey: ${keyPlaceholder}\n    roles:\n      - autocomplete`;
                           return (
                             <div className="rounded-md border border-outline-variant/70 bg-surface-container-lowest p-2.5 space-y-2">
@@ -1415,67 +1343,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ))}
                     </div>
                   )}
-
-                  {/* Chat de test connecté directement à POST /v1/chat/completions */}
-                  <div className="rounded-lg border border-primary/30 bg-surface-container-low/80 p-3 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-primary">
-                        Chat de test API entrante (/v1/chat/completions)
-                      </span>
-                      <span className="font-mono text-[10px] text-on-surface-variant">
-                        Simule une app cliente externe
-                      </span>
-                    </div>
-                    <input
-                      type="password"
-                      value={apiTestKey}
-                      onChange={(e) => setApiTestKey(e.target.value)}
-                      placeholder="Collez votre clé nx_live_... (pré-remplie à la création)"
-                      className="w-full rounded-md border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 font-mono text-[11px] text-on-surface outline-none focus:border-primary"
-                    />
-                    {apiTestMessages.length > 0 && (
-                      <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-md border border-outline-variant/60 bg-surface-container-lowest p-2.5 text-[11px]">
-                        {apiTestMessages.map((m, idx) => (
-                          <div
-                            key={idx}
-                            className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}
-                          >
-                            <div
-                              className={`max-w-[88%] space-y-0.5 rounded-md px-2.5 py-1.5 leading-relaxed ${
-                                m.role === 'user'
-                                  ? 'bg-primary text-on-primary'
-                                  : 'border border-outline-variant bg-surface-container-low text-on-surface'
-                              }`}
-                            >
-                              {m.role === 'assistant' ? renderMd(m.content) : m.content}
-                            </div>
-                            {m.meta && (
-                              <span className="mt-0.5 font-mono text-[9px] text-on-surface-variant">
-                                {m.meta}
-                              </span>
-                            )}
-                          </div>
-                        ))}
-                        <div ref={apiChatEndRef} />
-                      </div>
-                    )}
-                    <form onSubmit={handleApiTestSend} className="flex gap-2">
-                      <input
-                        type="text"
-                        value={apiTestInput}
-                        onChange={(e) => setApiTestInput(e.target.value)}
-                        placeholder="Envoyez un prompt comme une app externe..."
-                        className="flex-1 rounded-md border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 text-xs text-on-surface outline-none focus:border-primary"
-                      />
-                      <button
-                        type="submit"
-                        disabled={!apiTestKey.trim() || !apiTestInput.trim() || apiTestBusy}
-                        className="rounded-md bg-primary px-3 py-1.5 text-xs font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-40"
-                      >
-                        {apiTestBusy ? 'Envoi...' : 'Tester'}
-                      </button>
-                    </form>
-                  </div>
                 </div>
 
                 <div className="border-t border-outline-variant/60" />

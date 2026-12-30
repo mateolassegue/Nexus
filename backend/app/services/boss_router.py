@@ -91,6 +91,32 @@ _SPELL_CACHE: "OrderedDict[str, Tuple[float, str]]" = OrderedDict()
 _SPELL_CACHE_TTL_S = 180.0
 _SPELL_CACHE_MAX = 96
 
+_EN_TRANS_CACHE: "OrderedDict[str, Tuple[float, str]]" = OrderedDict()
+
+TRANSLATE_TO_EN_SYSTEM_PROMPT = (
+    "You are the Nexus Orchestrator translator. "
+    "Translate the user's request into clear, accurate, concise English for downstream specialist AI agents.\n"
+    "STRICT RULES:\n"
+    "1. NEVER answer the request or add commentary.\n"
+    "2. If the text is already in English, return it cleaned up without changing its meaning.\n"
+    "3. Keep ALL placeholders __NX_KEEP_0__, __NX_KEEP_1__, etc., exact file paths, identifiers, and technical terms intact.\n"
+    "4. Output ONLY the English translation, with no quotes or preamble."
+)
+
+TRANSLATE_FROM_EN_SYSTEM_PROMPT = (
+    "Tu es le traducteur de l'Orchestrateur Nexus. "
+    "Traduis la réponse technique suivante (en anglais) vers la langue du message utilisateur d'origine (français par défaut).\n"
+    "RÈGLES ABSOLUES :\n"
+    "1. Conserve intactes la structure Markdown, les listes et TOUS les marqueurs __NX_KEEP_0__, __NX_KEEP_1__, etc.\n"
+    "2. Ne rajoute ni introduction ni commentaire méta (« Voici la traduction... »).\n"
+    "3. Si la réponse est déjà dans la langue cible, recopie-la à l'identique."
+)
+
+_FRENCH_HINT_RE = re.compile(
+    r"[éèêëàâäîïôöùûüçœæ]|\b(bonjour|salut|merci|pourquoi|comment|quel|quelle|quels|quelles|peux|pouvez|fais|faire|crée|supprime|installe|affiche|donne|explique|avec|sans|dans|pour|sur|les|des|une|mon|ma|mes|ton|ta|tes|est|sont|être|avoir)\b",
+    re.IGNORECASE,
+)
+
 
 def protect_code_and_literals(text: str) -> Tuple[str, List[str]]:
     """Remplace blocs de code, chemins, fichiers et URLs par des marqueurs protégés avant correction."""
@@ -199,17 +225,140 @@ async def clean_prompt_spelling_via_boss(
     return raw
 
 
+async def translate_prompt_to_english_via_boss(
+    prompt: str,
+    boss_model: Optional[str] = None,
+    ollama_root: str = "http://127.0.0.1:11434",
+) -> str:
+    """Traduit le prompt utilisateur en anglais via l'Orchestrateur avant transmission intra-agents."""
+    raw = (prompt or "").strip()
+    if len(raw) < 4 or len(raw) > 2500:
+        return raw
+
+    masked, slots = protect_code_and_literals(raw)
+    prose_only = re.sub(r"__NX_KEEP_\d+__", "", masked).strip()
+    if len(prose_only) < 4:
+        return raw
+
+    ckey = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    now = time.monotonic()
+    cached = _EN_TRANS_CACHE.get(ckey)
+    if cached and (now - cached[0]) < _SPELL_CACHE_TTL_S:
+        _EN_TRANS_CACHE.move_to_end(ckey)
+        return cached[1]
+
+    mdl = (boss_model or get_configured_orchestrator() or "").strip()
+    if not mdl:
+        return raw
+
+    try:
+        async with httpx.AsyncClient(timeout=14.0, verify=False, trust_env=False) as client:
+            async with vram_coordinator.acquire(mdl, mdl, ollama_root=ollama_root):
+                r = await client.post(
+                    f"{ollama_root}/api/chat",
+                    json={
+                        "model": mdl,
+                        "stream": False,
+                        "think": False,
+                        "keep_alive": "15m",
+                        "messages": [
+                            {"role": "system", "content": TRANSLATE_TO_EN_SYSTEM_PROMPT},
+                            {"role": "user", "content": masked},
+                        ],
+                        "options": {
+                            "temperature": 0.0,
+                            "num_predict": min(640, max(64, len(masked) // 2 + 80)),
+                        },
+                    },
+                )
+            if r.status_code != 200:
+                return raw
+            msg = (r.json().get("message") or {})
+            cand = strip_think_tags(msg.get("content") or "").strip()
+            if cand.startswith('"') and cand.endswith('"') and len(cand) >= 2 and not raw.startswith('"'):
+                cand = cand[1:-1].strip()
+            if cand and all(f"__NX_KEEP_{i}__" in cand for i in range(len(slots))):
+                restored = restore_code_and_literals(cand, slots)
+                _EN_TRANS_CACHE[ckey] = (time.monotonic(), restored)
+                if len(_EN_TRANS_CACHE) > _SPELL_CACHE_MAX:
+                    _EN_TRANS_CACHE.popitem(last=False)
+                return restored
+    except Exception:
+        pass
+    return raw
+
+
+async def translate_output_from_english_via_boss(
+    agent_output: str,
+    user_prompt: str,
+    boss_model: Optional[str] = None,
+    ollama_root: str = "http://127.0.0.1:11434",
+) -> str:
+    """Traduit la réponse finale d'un agent (en anglais) vers la langue de l'utilisateur."""
+    raw = (agent_output or "").strip()
+    if not raw or len(raw) > 6000:
+        return agent_output
+    # Si la demande utilisateur n'est pas en français (ou déjà en anglais sans marqueurs FR), ne pas sur-traduire
+    if not _FRENCH_HINT_RE.search(user_prompt or ""):
+        return agent_output
+
+    masked, slots = protect_code_and_literals(raw)
+    prose_only = re.sub(r"__NX_KEEP_\d+__", "", masked).strip()
+    if len(prose_only) < 12:
+        return agent_output
+    # Si la prose est déjà majoritairement en français, inutile de retraduire
+    if len(_FRENCH_HINT_RE.findall(prose_only)) >= 4:
+        return agent_output
+
+    mdl = (boss_model or get_configured_orchestrator() or "").strip()
+    if not mdl:
+        return agent_output
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0, verify=False, trust_env=False) as client:
+            async with vram_coordinator.acquire(mdl, mdl, ollama_root=ollama_root):
+                r = await client.post(
+                    f"{ollama_root}/api/chat",
+                    json={
+                        "model": mdl,
+                        "stream": False,
+                        "think": False,
+                        "keep_alive": "15m",
+                        "messages": [
+                            {"role": "system", "content": TRANSLATE_FROM_EN_SYSTEM_PROMPT},
+                            {"role": "user", "content": f"Message utilisateur d'origine : {user_prompt[:250]}\n\nTexte à traduire :\n{masked}"},
+                        ],
+                        "options": {
+                            "temperature": 0.1,
+                            "num_predict": min(1536, max(160, len(masked) + 120)),
+                        },
+                    },
+                )
+            if r.status_code != 200:
+                return agent_output
+            msg = (r.json().get("message") or {})
+            cand = strip_think_tags(msg.get("content") or "").strip()
+            if cand and all(f"__NX_KEEP_{i}__" in cand for i in range(len(slots))):
+                return restore_code_and_literals(cand, slots)
+    except Exception:
+        pass
+    return agent_output
+
+
 async def correct_prompt_for_dispatch(
     prompt: str,
     boss_decision: Optional[Dict[str, Any]] = None,
     boss_model: Optional[str] = None,
     ollama_root: str = "http://127.0.0.1:11434",
 ) -> str:
-    """Retourne le prompt corrigé (sans fautes d'orthographe) à transmettre aux agents/chaînes."""
-    if boss_decision and isinstance(boss_decision.get("clean_prompt"), str) and boss_decision["clean_prompt"].strip():
-        return boss_decision["clean_prompt"].strip()
+    """Corrige et traduit le prompt en anglais via l'Orchestrateur avant transmission intra-agents."""
+    base = (
+        boss_decision["clean_prompt"].strip()
+        if boss_decision and isinstance(boss_decision.get("clean_prompt"), str) and boss_decision["clean_prompt"].strip()
+        else prompt
+    )
     mdl = boss_model or (boss_decision.get("boss_model") if boss_decision else None)
-    return await clean_prompt_spelling_via_boss(prompt, boss_model=mdl, ollama_root=ollama_root)
+    return await translate_prompt_to_english_via_boss(base, boss_model=mdl, ollama_root=ollama_root)
 
 SHORT_TARGET_ALIASES = {
     "coder": "agent-coder",

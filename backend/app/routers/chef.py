@@ -3,7 +3,7 @@
 import copy
 from datetime import datetime, timezone
 import time
-from typing import List
+from typing import List, Optional
 import uuid
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
@@ -68,6 +68,211 @@ async def _bg_unload_unused_models() -> None:
                     pass
         except Exception:
             pass
+
+
+async def _bg_pull_models(models: list[str]) -> None:
+    """Installe en arrière-plan une liste de modèles Ollama après validation web (quota disque vérifié)."""
+    from app.database import SessionLocal
+    from app.services.model_pulls import pull_ollama_model_tracked
+    from app.services.resource_manager import check_disk_quota_for_model
+
+    ollama_base = _ollama_root()
+    async with httpx.AsyncClient(timeout=300.0, verify=False, trust_env=False) as client:
+        installed_raw: list = []
+        try:
+            r_tags = await client.get(f"{ollama_base}/api/tags", timeout=5.0)
+            if r_tags.status_code == 200:
+                installed_raw = r_tags.json().get("models", [])
+        except Exception:
+            pass
+        for model_name in models or []:
+            m = (model_name or "").strip()
+            if not m:
+                continue
+            db = SessionLocal()
+            try:
+                quota = check_disk_quota_for_model(db, m, installed_raw)
+            finally:
+                db.close()
+            if not quota.get("allowed"):
+                continue
+            await pull_ollama_model_tracked(ollama_base, m, source="orchestrator_validated")
+
+
+async def _bg_delete_models(models: list[str]) -> None:
+    """Décharge puis supprime d'Ollama les modèles validés par l'utilisateur."""
+    ollama_base = _ollama_root()
+    async with httpx.AsyncClient(timeout=30.0, verify=False, trust_env=False) as client:
+        for model_name in models or []:
+            m = (model_name or "").strip()
+            if not m:
+                continue
+            try:
+                if "embed" in m.lower():
+                    await client.post(f"{ollama_base}/api/embed", json={"model": m, "input": "x", "keep_alive": 0})
+                else:
+                    await client.post(f"{ollama_base}/api/generate", json={"model": m, "prompt": "", "keep_alive": 0})
+            except Exception:
+                pass
+            try:
+                await client.request("DELETE", f"{ollama_base}/api/delete", json={"name": m}, timeout=15.0)
+            except Exception:
+                pass
+
+
+def _assign_model_in_tenant_chains(db: Session, tid: str, agent_query: str, model_name: str) -> Optional[str]:
+    """Assigne `model_name` au premier agent correspondant à `agent_query` dans les chaînes du tenant."""
+    q_low = (agent_query or "").lower()
+    chains = db.query(AgentChain).filter(AgentChain.tenant_id == tid).all()
+    for ch in chains:
+        nodes = copy.deepcopy(ch.nodes or [])
+        updated = False
+        for n in nodes:
+            d = n.get("data", {}) if isinstance(n, dict) else {}
+            if d.get("node_type") not in ("agent", "tool"):
+                continue
+            lbl = str(d.get("label") or "").lower()
+            role = str(d.get("role") or "").lower()
+            nid = str(n.get("id") or "").lower()
+            if (lbl and lbl in q_low) or (nid and nid in q_low) or any(tok in lbl or tok in role for tok in q_low.split() if len(tok) >= 4):
+                d["model"] = model_name
+                n["data"] = d
+                updated = True
+                break
+        if updated:
+            ch.nodes = nodes
+            ch.version += 1
+            recompute_chain_health(db, ch)
+            return ch.id
+    return None
+
+
+async def _apply_workspace_snapshot(
+    db: Session,
+    tid: str,
+    snap: dict,
+    user_email: str,
+    background_tasks: BackgroundTasks,
+) -> list[str]:
+    """Applique une opération globale validée (chaînes, install/suppression de modèles, assignation)."""
+    if snap.get("delete_all"):
+        existing = db.query(AgentChain).filter(AgentChain.tenant_id == tid).all()
+        for ch in existing:
+            db.delete(ch)
+        db.flush()
+        background_tasks.add_task(_bg_unload_unused_models)
+
+    created_ids: list[str] = []
+    for spec in snap.get("create_chains", []):
+        new_nodes = copy.deepcopy(spec.get("nodes", []))
+        _validate_node_connectors(db, tid, new_nodes)
+        new_chain = AgentChain(
+            id=f"chain-{uuid.uuid4().hex[:8]}",
+            tenant_id=tid,
+            name=spec.get("name", "Nouvelle Chaîne"),
+            description=spec.get("description", ""),
+            category=spec.get("category", "Développement"),
+            status="operational",
+            version=1,
+            nodes=new_nodes,
+            edges=copy.deepcopy(spec.get("edges", [])),
+        )
+        recompute_chain_health(db, new_chain)
+        db.add(new_chain)
+        db.flush()
+        db.add(
+            ChainVersion(
+                id=f"ver-{uuid.uuid4().hex[:8]}",
+                chain_id=new_chain.id,
+                tenant_id=tid,
+                version=1,
+                summary="Création validée via Orchestrateur",
+                author_email=user_email,
+                source="chef",
+                nodes_snapshot=copy.deepcopy(new_chain.nodes),
+                edges_snapshot=copy.deepcopy(new_chain.edges),
+            )
+        )
+        created_ids.append(new_chain.id)
+        background_tasks.add_task(_bg_activate_chain_models, new_nodes)
+
+    if snap.get("install_models"):
+        background_tasks.add_task(_bg_pull_models, list(snap["install_models"]))
+
+    if snap.get("delete_models"):
+        background_tasks.add_task(_bg_delete_models, list(snap["delete_models"]))
+
+    assign = snap.get("assign_agent_model")
+    if isinstance(assign, dict) and assign.get("model"):
+        target_model = str(assign["model"]).strip()
+        ch_id = _assign_model_in_tenant_chains(db, tid, str(assign.get("agent_query") or ""), target_model)
+        if ch_id:
+            created_ids.append(ch_id)
+        background_tasks.add_task(_bg_pull_models, [target_model])
+
+    return created_ids
+
+
+async def create_pending_web_proposal_from_chat(
+    db: Session,
+    tenant_id: str,
+    user_email: str,
+    user_message: str,
+    result: dict,
+) -> ChefProposalOut:
+    """Crée et diffuse sur la page web une proposition Valider/Refuser depuis /api/chat/completions ou /v1/chat/completions."""
+    prop_id = f"chef-{uuid.uuid4().hex[:8]}"
+    first_chain = (
+        db.query(AgentChain)
+        .filter(AgentChain.tenant_id == tenant_id)
+        .order_by(AgentChain.created_at.asc())
+        .first()
+    )
+    if not first_chain:
+        out = ChefProposalOut(
+            id=prop_id,
+            chain_id="workspace",
+            user_email=user_email,
+            user_request=user_message.strip(),
+            assistant_reply=result["assistant_reply"],
+            action_type=result["action_type"],
+            diff_summary=result.get("diff_summary") or [],
+            before_snapshot=result.get("before_snapshot") or {},
+            after_snapshot=result.get("after_snapshot"),
+            mode_used=result.get("mode_used", "rules"),
+            status="pending",
+            created_at=datetime.now(timezone.utc),
+            decided_at=None,
+        )
+        _WORKSPACE_PROPOSALS[prop_id] = {"tenant_id": tenant_id, "out": out}
+        await ws_manager.broadcast_tenant(
+            tenant_id,
+            {"type": "chef_proposal", "chain_id": "workspace", "proposal_id": prop_id, "status": "pending"},
+        )
+        return out
+
+    proposal = ChefProposal(
+        id=prop_id,
+        tenant_id=tenant_id,
+        chain_id=first_chain.id,
+        user_email=user_email,
+        user_request=user_message.strip(),
+        assistant_reply=result["assistant_reply"],
+        action_type=result["action_type"],
+        diff_summary=result.get("diff_summary") or [],
+        before_snapshot=result.get("before_snapshot") or {},
+        after_snapshot=result.get("after_snapshot"),
+        mode_used=result.get("mode_used", "rules"),
+        status="pending",
+    )
+    db.add(proposal)
+    db.commit()
+    db.refresh(proposal)
+    await ws_manager.broadcast_tenant(
+        tenant_id,
+        {"type": "chef_proposal", "chain_id": first_chain.id, "proposal_id": proposal.id, "status": "pending"},
+    )
+    return ChefProposalOut.model_validate(proposal)
 
 
 async def _bg_activate_chain_models(nodes: list) -> None:
@@ -145,7 +350,14 @@ def chef_history(chain_id: str, user: User = Depends(get_current_user), db: Sess
     q = db.query(ChefProposal).filter(ChefProposal.tenant_id == chain.tenant_id)
     if chain.id != "workspace":
         q = q.filter((ChefProposal.chain_id == chain.id) | (ChefProposal.chain_id.is_(None)))
-    return q.order_by(ChefProposal.created_at.asc()).limit(40).all()
+        return q.order_by(ChefProposal.created_at.asc()).limit(40).all()
+    db_items = [ChefProposalOut.model_validate(p) for p in q.order_by(ChefProposal.created_at.asc()).limit(30).all()]
+    ws_items = [
+        entry["out"]
+        for entry in _WORKSPACE_PROPOSALS.values()
+        if entry.get("tenant_id") == chain.tenant_id
+    ]
+    return db_items + ws_items
 
 
 @router.post("/propose", response_model=ChefProposalOut, summary="Envoyer une instruction au Chef (génère une carte Avant/Après)")
@@ -304,26 +516,7 @@ async def chef_apply(
         out: ChefProposalOut = entry["out"]
         tid = entry["tenant_id"]
         snap = out.after_snapshot or {}
-        created_ids = []
-        for spec in snap.get("create_chains", []):
-            new_nodes = copy.deepcopy(spec.get("nodes", []))
-            _validate_node_connectors(db, tid, new_nodes)
-            new_chain = AgentChain(
-                id=f"chain-{uuid.uuid4().hex[:8]}",
-                tenant_id=tid,
-                name=spec.get("name", "Nouvelle Chaîne"),
-                description=spec.get("description", ""),
-                category=spec.get("category", "Développement"),
-                status="operational",
-                version=1,
-                nodes=new_nodes,
-                edges=copy.deepcopy(spec.get("edges", [])),
-            )
-            recompute_chain_health(db, new_chain)
-            db.add(new_chain)
-            db.flush()
-            created_ids.append(new_chain.id)
-            background_tasks.add_task(_bg_activate_chain_models, new_nodes)
+        created_ids = await _apply_workspace_snapshot(db, tid, snap, user.email, background_tasks)
         db.commit()
         if created_ids:
             await ws_manager.broadcast_tenant(
@@ -352,47 +545,7 @@ async def chef_apply(
         db.flush()
         proposal_out = ChefProposalOut.model_validate(proposal)
 
-        if snap.get("delete_all"):
-            existing = db.query(AgentChain).filter(AgentChain.tenant_id == tid).all()
-            for ch in existing:
-                db.delete(ch)
-            db.flush()
-            background_tasks.add_task(_bg_unload_unused_models)
-
-        created_ids = []
-        for spec in snap.get("create_chains", []):
-            new_nodes = copy.deepcopy(spec.get("nodes", []))
-            _validate_node_connectors(db, tid, new_nodes)
-            new_chain = AgentChain(
-                id=f"chain-{uuid.uuid4().hex[:8]}",
-                tenant_id=tid,
-                name=spec.get("name", "Nouvelle Chaîne"),
-                description=spec.get("description", ""),
-                category=spec.get("category", "Développement"),
-                status="operational",
-                version=1,
-                nodes=new_nodes,
-                edges=copy.deepcopy(spec.get("edges", [])),
-            )
-            recompute_chain_health(db, new_chain)
-            db.add(new_chain)
-            db.flush()
-            db.add(
-                ChainVersion(
-                    id=f"ver-{uuid.uuid4().hex[:8]}",
-                    chain_id=new_chain.id,
-                    tenant_id=tid,
-                    version=1,
-                    summary="Création validée via Orchestrateur",
-                    author_email=user.email,
-                    source="chef",
-                    nodes_snapshot=copy.deepcopy(new_chain.nodes),
-                    edges_snapshot=copy.deepcopy(new_chain.edges),
-                )
-            )
-            created_ids.append(new_chain.id)
-            background_tasks.add_task(_bg_activate_chain_models, new_nodes)
-
+        created_ids = await _apply_workspace_snapshot(db, tid, snap, user.email, background_tasks)
         db.commit()
         log_audit(db, user.email, "ORCHESTRATOR_WORKSPACE_APPLIED", "chain", created_ids[0] if created_ids else None, tid, detail=f"delete_all={snap.get('delete_all')}, created={len(created_ids)}")
         await ws_manager.broadcast_tenant(tid, {"type": "chain_updated", "chain_id": created_ids[0] if created_ids else "", "version": 1, "status": "operational"})
@@ -443,6 +596,11 @@ def chef_reject(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if chain_id == "workspace" and proposal_id in _WORKSPACE_PROPOSALS:
+        entry = _WORKSPACE_PROPOSALS.pop(proposal_id)
+        out: ChefProposalOut = entry["out"]
+        return out.model_copy(update={"status": "rejected", "decided_at": datetime.now(timezone.utc)})
+
     chain = _get_chain(chain_id, user, db)
     proposal = (
         db.query(ChefProposal)

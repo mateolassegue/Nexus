@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   BarChart3,
   Check,
+  Cpu,
   Download,
   GitBranch,
   Search,
@@ -112,13 +113,6 @@ interface ApiChatTurn {
   streaming?: boolean;
 }
 
-const API_CHAT_SUGGESTIONS = [
-  'Bonjour, quel est l’état de mon espace ?',
-  'Explique-moi le rôle des agents disponibles',
-  'Écris une fonction Python pour parser un fichier JSON',
-  'Fais un résumé structuré des bonnes pratiques sécurité API',
-];
-
 function fallbackNodeAvatar(nodeType: string): ClusterAvatarSpec {
   switch (nodeType) {
     case 'rag':
@@ -150,6 +144,16 @@ export const CockpitPage: React.FC = () => {
       return [];
     }
   });
+  const [pendingProposals, setPendingProposals] = useState<
+    Array<{
+      id: string;
+      chain_id: string;
+      assistant_reply: string;
+      diff_summary: Array<string | { action?: string; node?: string; detail?: string }>;
+      status: string;
+    }>
+  >([]);
+  const [decidingProposalId, setDecidingProposalId] = useState<string | null>(null);
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
   const [selectedChainNode, setSelectedChainNode] = useState<ChainNodeDTO | null>(null);
   const [inspectedChainId, setInspectedChainId] = useState<string | null>(null);
@@ -277,6 +281,11 @@ export const CockpitPage: React.FC = () => {
     setChains(chList);
     setDashMetrics(dash);
     setPromptTraces(traces);
+    const propTarget = chList[0]?.id || 'workspace';
+    const props = await apiFetch<Array<{ id: string; chain_id: string; assistant_reply: string; diff_summary: Array<string | { action?: string; node?: string; detail?: string }>; status: string }>>(
+      `/api/chains/${encodeURIComponent(propTarget)}/chef/history`,
+    ).catch(() => []);
+    setPendingProposals(props.filter((p) => p.status === 'pending'));
   }, [effTenant, pushSample]);
 
   useEffect(() => {
@@ -635,6 +644,26 @@ export const CockpitPage: React.FC = () => {
     }
   };
 
+  const handleProposalDecision = async (
+    prop: { id: string; chain_id: string; diff_summary: Array<string | { action?: string; node?: string; detail?: string }> },
+    decision: 'apply' | 'reject',
+  ) => {
+    setDecidingProposalId(prop.id);
+    try {
+      await apiFetch(
+        `/api/chains/${encodeURIComponent(prop.chain_id || 'workspace')}/chef/${encodeURIComponent(prop.id)}/${decision}`,
+        { method: 'POST' },
+      );
+      setPendingProposals((prev) => prev.filter((p) => p.id !== prop.id));
+      notify(decision === 'apply' ? 'Action validée et lancée !' : 'Proposition refusée.');
+      await loadData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erreur lors de la validation.');
+    } finally {
+      setDecidingProposalId(null);
+    }
+  };
+
   const handleClearApiChat = () => {
     setApiChatHistory([]);
     try {
@@ -734,26 +763,7 @@ export const CockpitPage: React.FC = () => {
                   )}
                 </div>
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <h2 className="font-headline text-headline-sm text-on-surface">Orchestrateur</h2>
-                    {onboarding?.elastic_active && (
-                      <span
-                        title={onboarding.scale_reason || 'Boss Élastique : adapte automatiquement sa taille selon les autres modèles'}
-                        className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-primary"
-                      >
-                        Élastique
-                      </span>
-                    )}
-                  </div>
-                  {onboarding?.configured_orchestrator ? (
-                    <div className="truncate font-mono text-[10px] text-success">
-                      ● {onboarding.configured_orchestrator} · API /v1
-                    </div>
-                  ) : needsOrchestrator ? (
-                    <div className="truncate font-mono text-[10px] text-on-surface-variant">
-                      En attente d&apos;activation
-                    </div>
-                  ) : null}
+                  <h2 className="font-headline text-headline-sm text-on-surface">Orchestrateur</h2>
                 </div>
               </div>
               {apiChatHistory.length > 0 && (
@@ -875,24 +885,6 @@ export const CockpitPage: React.FC = () => {
                     : `Activer ${selectedOrchCandidate || onboarding.recommended_orchestrator.id}`}
                 </button>
               </div>
-            ) : apiChatHistory.length === 0 ? (
-              <div className="space-y-2.5 rounded-md bg-surface-container-low p-3 text-xs leading-relaxed text-on-surface-variant">
-                <p>
-                  Parlez directement à l&apos;<strong className="text-on-surface">Orchestrateur Nexus</strong> exactement comme via l&apos;API OpenAI (<code className="rounded bg-surface-container-high px-1 py-0.5 font-mono text-[10px] text-secondary">/v1/chat/completions</code>) : routage Boss, agents spécialisés, RAG et suivi en direct dans le graphe.
-                </p>
-                <div className="flex flex-col gap-1.5">
-                  {API_CHAT_SUGGESTIONS.map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      onClick={() => sendChefMessage(s)}
-                      className="rounded border border-outline-variant bg-surface-container px-2.5 py-1.5 text-left text-[11px] text-primary transition hover:border-primary"
-                    >
-                      « {s} »
-                    </button>
-                  ))}
-                </div>
-              </div>
             ) : null}
             {apiChatHistory.map((item) =>
               item.role === 'user' ? (
@@ -950,6 +942,47 @@ export const CockpitPage: React.FC = () => {
               ),
             )}
 
+            {pendingProposals.map((prop) => (
+              <div
+                key={prop.id}
+                className="space-y-2 rounded-md border border-primary/40 bg-primary/10 p-2.5 text-xs text-on-surface"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-primary">Validation requise</span>
+                  <span className="font-mono text-[10px] text-on-surface-variant">{prop.id}</span>
+                </div>
+                {prop.diff_summary?.length > 0 && (
+                  <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-on-surface-variant">
+                    {prop.diff_summary.map((d, idx) => (
+                      <li key={idx}>
+                        {typeof d === 'string' ? d : (d.detail || d.node || d.action || 'Action')}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={decidingProposalId === prop.id}
+                    onClick={() => handleProposalDecision(prop, 'apply')}
+                    className="inline-flex flex-1 items-center justify-center gap-1 rounded bg-primary px-2.5 py-1.5 text-[11px] font-semibold text-on-primary transition hover:bg-primary-container hover:text-white disabled:opacity-50"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    Valider
+                  </button>
+                  <button
+                    type="button"
+                    disabled={decidingProposalId === prop.id}
+                    onClick={() => handleProposalDecision(prop, 'reject')}
+                    className="inline-flex items-center justify-center gap-1 rounded border border-outline-variant bg-surface-container px-2.5 py-1.5 text-[11px] text-on-surface-variant transition hover:border-red-400 hover:text-red-300 disabled:opacity-50"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    Refuser
+                  </button>
+                </div>
+              </div>
+            ))}
+
             {sending && (
               <div className="rounded-md bg-surface-container-low p-2.5 text-xs text-secondary">
                 L’Orchestrateur analyse la chaîne…
@@ -987,25 +1020,38 @@ export const CockpitPage: React.FC = () => {
 
         {/* COLONNE CENTRALE : Usine 3D plein cadre + Log des graphes d'exécution */}
         <div className="flex min-h-0 flex-col gap-4 lg:overflow-hidden">
-          <section className="relative flex min-h-[460px] flex-[2] flex-col overflow-hidden rounded-lg border border-outline-variant bg-[#131820]">
-            <Factory3DClusterHQ
-              activeModels={activeModels}
-              activeAgents={activeAgents}
-              inactiveModels={restingAssignedModels}
-              selectedModelId={selectedModelId}
-              vramTotalGb={cluster?.vram_total_gb ?? 0}
-              vramFreeGb={cluster?.vram_free_gb ?? 0}
-              gpuName={cluster?.gpus?.[0]?.name || cluster?.cluster_label}
-              storageUsedGb={cluster?.storage_used_gb}
-              storageTotalGb={cluster?.storage_total_gb}
-              archiveFilesCount={cluster?.archive_files_count ?? 0}
-              onSelectModel={(id) => {
-                setSelectedChainNode(null);
-                setSelectedModelId(id);
-              }}
-              onLoadModel={handleLoadModel}
-              onUnloadModel={handleUnloadModel}
-            />
+          <section className="relative flex min-h-[340px] flex-1 flex-col overflow-hidden rounded-lg border border-outline-variant bg-[#131820]">
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-outline-variant bg-surface-container-low/50 px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <Cpu className="h-4 w-4 text-primary" />
+                <h2 className="font-headline text-headline-md text-on-surface">
+                  Cluster 3D
+                </h2>
+                <span className="rounded bg-surface-container-high px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-on-surface-variant">
+                  {activeModels.length} actif(s)
+                </span>
+              </div>
+            </div>
+            <div className="relative min-h-0 flex-1">
+              <Factory3DClusterHQ
+                activeModels={activeModels}
+                activeAgents={activeAgents}
+                inactiveModels={restingAssignedModels}
+                selectedModelId={selectedModelId}
+                vramTotalGb={cluster?.vram_total_gb ?? 0}
+                vramFreeGb={cluster?.vram_free_gb ?? 0}
+                gpuName={cluster?.gpus?.[0]?.name || cluster?.cluster_label}
+                storageUsedGb={cluster?.storage_used_gb}
+                storageTotalGb={cluster?.storage_total_gb}
+                archiveFilesCount={cluster?.archive_files_count ?? 0}
+                onSelectModel={(id) => {
+                  setSelectedChainNode(null);
+                  setSelectedModelId(id);
+                }}
+                onLoadModel={handleLoadModel}
+                onUnloadModel={handleUnloadModel}
+              />
+            </div>
           </section>
 
           {/* Log des graphes d'exécution en direct (remplace la zone Chaînes d'agents) */}
@@ -1014,7 +1060,7 @@ export const CockpitPage: React.FC = () => {
               <div className="flex items-center gap-2">
                 <GitBranch className="h-4 w-4 text-primary" />
                 <h2 className="font-headline text-headline-md text-on-surface">
-                  Log des graphes d&apos;exécution
+                  Logs d&apos;exécution
                 </h2>
                 <span className="rounded bg-surface-container-high px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-on-surface-variant">
                   {promptTraces.length}
@@ -1037,13 +1083,6 @@ export const CockpitPage: React.FC = () => {
                     className="h-7 w-44 rounded-md border border-outline-variant bg-surface-container-lowest pl-7 pr-2 text-[11px] text-on-surface placeholder:text-on-surface-variant focus:border-primary focus:outline-none sm:w-56"
                   />
                 </div>
-                <button
-                  type="button"
-                  onClick={openCatalogModal}
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-primary/40 bg-primary/10 px-2.5 text-[11px] font-semibold text-primary transition hover:bg-primary hover:text-on-primary"
-                >
-                  + Catalogue
-                </button>
               </div>
             </div>
 
