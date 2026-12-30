@@ -2067,6 +2067,29 @@ def _live_orchestrated_sse_response(
     )
 
 
+class _SessionKeyContext:
+    """Contexte léger compatible avec InboundApiKey pour le chat cockpit authentifié par session."""
+
+    def __init__(self, tenant_id: str, label: str) -> None:
+        self.tenant_id = tenant_id
+        self.label = label
+
+
+@router.post("/api/chat/completions", summary="Parler à l'Orchestrateur depuis le Cockpit (même moteur que /v1/chat/completions)")
+async def cockpit_chat_completions(
+    payload: ChatCompletionRequest,
+    tenant_id: Optional[str] = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    eff_tid = resolve_effective_tenant_id(user, tenant_id) or user.tenant_id
+    if not eff_tid:
+        first_t = db.query(Tenant).order_by(Tenant.created_at.asc()).first()
+        eff_tid = first_t.id if first_t else "tenant-alpha"
+    key_ctx = _SessionKeyContext(tenant_id=eff_tid, label=f"cockpit:{user.email}")
+    return await _handle_chat_completions(payload, key_ctx, db)
+
+
 @router.post("/v1/chat/completions", summary="Exécuter une chaîne Nexus via l'API OpenAI-compatible")
 async def openai_chat_completions(
     payload: ChatCompletionRequest,
@@ -2074,8 +2097,16 @@ async def openai_chat_completions(
     x_api_key: Optional[str] = Header(default=None, alias="x-api-key"),
     api_key: Optional[str] = Header(default=None, alias="api-key"),
     db: Session = Depends(get_db),
-) -> Dict[str, Any]:
+):
     key_obj = _authenticate_inbound_key(authorization, db, x_api_key=x_api_key, api_key=api_key)
+    return await _handle_chat_completions(payload, key_obj, db)
+
+
+async def _handle_chat_completions(
+    payload: ChatCompletionRequest,
+    key_obj: Any,
+    db: Session,
+) -> Any:
     t0 = time.perf_counter()
 
     # Extrait les messages complets (y compris `tool_calls` et `role: "tool"` pour VS Code / Cline / n8n)

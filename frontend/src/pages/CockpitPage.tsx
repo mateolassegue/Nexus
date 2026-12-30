@@ -6,13 +6,11 @@ import {
   BarChart3,
   Check,
   Download,
-  Eraser,
   GitBranch,
-  Package,
   Search,
   Send,
+  Trash2,
   X,
-  XCircle,
 } from 'lucide-react';
 import {
   Area,
@@ -29,13 +27,13 @@ import { useAuth } from '../lib/auth';
 import {
   AgentChain,
   ChainNodeDTO,
-  ChefProposal,
   ClusterAvatarSpec,
   ClusterModel,
   ClusterStatus,
   DashboardData,
 } from '../types';
-import { ActiveAgentAvatar, PixelAgentSprite, PixelClusterHQ } from '../components/PixelClusterHQ';
+import { ActiveAgentAvatar, PixelAgentSprite } from '../components/PixelClusterHQ';
+import { Factory3DClusterHQ } from '../components/Factory3DClusterHQ';
 import { ArchivesModal } from '../components/ArchivesModal';
 import { PromptTraceEntry, PromptTracesTab } from '../components/PromptTracesTab';
 import { formatCompactTokens, formatNumber, formatTimeFr } from '../lib/format';
@@ -103,55 +101,22 @@ function renderMarkdownBlock(text: string): React.ReactNode {
   });
 }
 
-function extractInteractiveChoices(reply: string, modeUsed?: string): Array<{ label: string; prompt: string }> {
-  // 1. Catalogue de chaînes d'entreprise -> boutons 1-clic directs
-  if (modeUsed === 'catalog' || reply.includes('Voici les chaînes d\'entreprise prêtes à créer')) {
-    const matches = Array.from(reply.matchAll(/\*\*([^*]+)\*\*/g)).map((m) => m[1].trim());
-    const poles = new Set([
-      'Développement & IT',
-      'Support Client & SAV',
-      'Commercial & Marketing',
-      'Finance, Juridique & Admin',
-      'Ressources Humaines',
-      'Industrie, CAO & ERP',
-      'Multi-Agents MoE',
-    ]);
-    const chainNames = matches.filter((m) => !poles.has(m));
-    return chainNames.slice(0, 15).map((name) => ({
-      label: name,
-      prompt: `Crée une chaîne ${name}`,
-    }));
-  }
-
-  // 2. Suggestions citées entre guillemets « ... »
-  const quoted = Array.from(reply.matchAll(/«\s*([^»]+?)\s*»/g)).map((m) => m[1].trim());
-  if (quoted.length > 0) {
-    return quoted.slice(0, 4).map((q) => ({ label: q, prompt: q }));
-  }
-
-  // 3. Uniquement si l'Orchestrateur pose une vraie question de confirmation d'action (jamais sur "Comment puis-je t'aider ?")
-  const lower = reply.toLowerCase();
-  const isActionConfirm =
-    reply.includes('?') &&
-    (lower.includes('veux-tu que je') ||
-      lower.includes('souhaites-tu que je') ||
-      lower.includes('confirmes-tu') ||
-      lower.includes('dois-je créer') ||
-      lower.includes('dois-je supprimer'));
-  if (isActionConfirm) {
-    return [
-      { label: 'Oui, vas-y', prompt: 'Oui, vas-y' },
-      { label: 'Non merci', prompt: 'Non merci' },
-    ];
-  }
-  return [];
+interface ApiChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  reasoning?: string;
+  model?: string;
+  routedTo?: string;
+  createdAt: string;
+  streaming?: boolean;
 }
 
-const CHEF_SUGGESTIONS = [
-  'Pourquoi cette chaîne est en panne ?',
-  'Remplace le modèle d’audit par Ollama Qwen',
-  'Ajoute une étape de relecture avant la sortie',
-  'Rends le prompt de synthèse plus concis',
+const API_CHAT_SUGGESTIONS = [
+  'Bonjour, quel est l’état de mon espace ?',
+  'Explique-moi le rôle des agents disponibles',
+  'Écris une fonction Python pour parser un fichier JSON',
+  'Fais un résumé structuré des bonnes pratiques sécurité API',
 ];
 
 function fallbackNodeAvatar(nodeType: string): ClusterAvatarSpec {
@@ -176,8 +141,15 @@ export const CockpitPage: React.FC = () => {
   const [cluster, setCluster] = useState<ClusterStatus | null>(null);
   const [chains, setChains] = useState<AgentChain[]>([]);
   const [dashMetrics, setDashMetrics] = useState<DashboardData | null>(null);
-  const [activeChainId, setActiveChainId] = useState<string>('');
-  const [chefHistory, setChefHistory] = useState<ChefProposal[]>([]);
+  const chatStorageKey = `nexus.apiChat.${effTenant || user?.tenant_id || 'default'}`;
+  const [apiChatHistory, setApiChatHistory] = useState<ApiChatTurn[]>(() => {
+    try {
+      const raw = window.sessionStorage.getItem(`nexus.apiChat.${effTenant || user?.tenant_id || 'default'}`);
+      return raw ? (JSON.parse(raw) as ApiChatTurn[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
   const [selectedChainNode, setSelectedChainNode] = useState<ChainNodeDTO | null>(null);
   const [inspectedChainId, setInspectedChainId] = useState<string | null>(null);
@@ -266,15 +238,11 @@ export const CockpitPage: React.FC = () => {
   const [traceSearch, setTraceSearch] = useState('');
 
   const [chatInput, setChatInput] = useState('');
-  const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
-  const [answeredChoices, setAnsweredChoices] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
   const [busyModel, setBusyModel] = useState<string | null>(null);
-  const [purging, setPurging] = useState(false);
   const [selectedOrchCandidate, setSelectedOrchCandidate] = useState<string>('');
   const [selectedOrchMode, setSelectedOrchMode] = useState<'auto' | 'manual'>('auto');
   const [activatingOrch, setActivatingOrch] = useState(false);
-  const [tick, setTick] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -309,22 +277,7 @@ export const CockpitPage: React.FC = () => {
     setChains(chList);
     setDashMetrics(dash);
     setPromptTraces(traces);
-    setActiveChainId((prev) => {
-      if (prev && chList.some((c) => c.id === prev)) return prev;
-      const op = chList.find((c) => c.status === 'operational');
-      return op?.id || chList[0]?.id || '';
-    });
   }, [effTenant, pushSample]);
-
-  const loadChefHistory = useCallback(async (cid: string) => {
-    if (!cid) return;
-    try {
-      const h = await apiFetch<ChefProposal[]>(`/api/chains/${cid}/chef/history`);
-      setChefHistory(h);
-    } catch {
-      setChefHistory([]);
-    }
-  }, []);
 
   useEffect(() => {
     loadData();
@@ -363,22 +316,26 @@ export const CockpitPage: React.FC = () => {
   }, [effTenant, hasRunningTrace]);
 
   useEffect(() => {
-    if (activeChainId) loadChefHistory(activeChainId);
-  }, [activeChainId, loadChefHistory]);
+    try {
+      const raw = window.sessionStorage.getItem(chatStorageKey);
+      setApiChatHistory(raw ? (JSON.parse(raw) as ApiChatTurn[]) : []);
+    } catch {
+      setApiChatHistory([]);
+    }
+  }, [chatStorageKey]);
 
-  // Animation douce des collaborateurs dans l'open-space
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (!document.documentElement.classList.contains('nexus-reduced-motion')) {
-        setTick((t) => t + 1);
-      }
-    }, 2400);
-    return () => clearInterval(timer);
-  }, []);
+    try {
+      const toStore = apiChatHistory.filter((m) => !m.streaming).slice(-40);
+      window.sessionStorage.setItem(chatStorageKey, JSON.stringify(toStore));
+    } catch {
+      // ignore storage errors
+    }
+  }, [apiChatHistory, chatStorageKey]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chefHistory.length, sending]);
+  }, [apiChatHistory, sending]);
 
   const activeModels = useMemo(
     () => (cluster?.models || []).filter((m) => m.active),
@@ -395,7 +352,6 @@ export const CockpitPage: React.FC = () => {
   );
   const onboarding = cluster?.onboarding;
   const needsOrchestrator = onboarding?.state === 'needs_orchestrator';
-  const needsChains = onboarding?.state === 'needs_chains';
 
   useEffect(() => {
     if (onboarding?.recommended_orchestrator?.id && !selectedOrchCandidate) {
@@ -520,72 +476,177 @@ export const CockpitPage: React.FC = () => {
     }
   };
 
-  const handleUnloadIdle = async () => {
-    setPurging(true);
-    try {
-      const res = await apiFetch<{ message: string; count: number }>('/api/cluster/models/unload-idle', {
-        method: 'POST',
-      });
-      await loadData();
-      notify(res.message);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Échec du nettoyage.');
-    } finally {
-      setPurging(false);
-    }
-  };
-
   const sendChefMessage = async (rawText: string) => {
     const text = rawText.trim();
-    const targetId = activeChainId || 'workspace';
     if (!text || sending) return;
     setChatInput('');
     setSending(true);
+
+    const nowIso = new Date().toISOString();
+    const userTurn: ApiChatTurn = {
+      id: `u-${Date.now()}`,
+      role: 'user',
+      content: text,
+      createdAt: nowIso,
+    };
+    const assistantId = `a-${Date.now() + 1}`;
+    const placeholderTurn: ApiChatTurn = {
+      id: assistantId,
+      role: 'assistant',
+      content: '',
+      reasoning: '',
+      createdAt: nowIso,
+      streaming: true,
+    };
+
+    const conversationPayload = [
+      ...apiChatHistory
+        .filter((m) => !m.streaming && m.content.trim())
+        .slice(-16)
+        .map((m) => ({ role: m.role, content: m.content })),
+      { role: 'user', content: text },
+    ];
+
+    setApiChatHistory((prev) => [...prev, userTurn, placeholderTurn]);
+
     try {
-      const prop = await apiFetch<ChefProposal>(`/api/chains/${targetId}/chef/propose`, {
+      const resp = await fetch(withTenantParam('/api/chat/completions', effTenant), {
         method: 'POST',
-        body: JSON.stringify({ message: text, use_llm: true }),
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'nexus',
+          messages: conversationPayload,
+          stream: true,
+        }),
       });
-      setChefHistory((prev) => [...prev, prop]);
-      if (targetId === 'workspace' && prop.status === 'applied') {
-        await loadData();
+
+      if (!resp.ok) {
+        let errDetail = `Erreur ${resp.status}`;
+        try {
+          const errJson = await resp.json();
+          if (errJson?.detail) errDetail = String(errJson.detail);
+        } catch {
+          // ignore
+        }
+        throw new Error(errDetail);
       }
+
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/event-stream') && resp.body) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        let accContent = '';
+        let accReasoning = '';
+        let usedModel = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const dataStr = line.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
+            try {
+              const chunk = JSON.parse(dataStr);
+              if (chunk.model && !usedModel) usedModel = String(chunk.model);
+              const delta = chunk.choices?.[0]?.delta;
+              if (delta?.reasoning_content) {
+                accReasoning += String(delta.reasoning_content);
+              }
+              if (delta?.content) {
+                accContent += String(delta.content);
+              }
+              setApiChatHistory((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId
+                    ? {
+                        ...m,
+                        content: accContent,
+                        reasoning: accReasoning,
+                        model: usedModel || m.model,
+                      }
+                    : m,
+                ),
+              );
+            } catch {
+              // ignore malformed SSE chunk
+            }
+          }
+        }
+
+        setApiChatHistory((prev) =>
+          prev.map((m) =>
+            m.id === assistantId
+              ? {
+                  ...m,
+                  content: accContent || 'Aucune réponse reçue.',
+                  reasoning: accReasoning,
+                  model: usedModel || m.model,
+                  streaming: false,
+                }
+              : m,
+          ),
+        );
+      } else {
+        const data = await resp.json();
+        const replyText =
+          data?.choices?.[0]?.message?.content ||
+          data?.output_text ||
+          'Aucune réponse reçue.';
+        const usedModel = data?.model ? String(data.model) : undefined;
+        const routedTo = data?.nexus_orchestration?.routed_to
+          ? String(data.nexus_orchestration.routed_to)
+          : undefined;
+
+        setApiChatHistory((prev) =>
+          prev.map((m) =>
+            m.id === assistantId
+              ? {
+                  ...m,
+                  content: String(replyText),
+                  model: usedModel,
+                  routedTo,
+                  streaming: false,
+                }
+              : m,
+          ),
+        );
+      }
+      await loadData();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Erreur lors de la communication avec le Chef.');
+      const msg = err instanceof Error ? err.message : "Erreur lors de la communication avec l'Orchestrateur.";
+      notify(msg);
+      setApiChatHistory((prev) =>
+        prev.map((m) =>
+          m.id === assistantId
+            ? { ...m, content: `⚠️ ${msg}`, streaming: false }
+            : m,
+        ),
+      );
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleClearApiChat = () => {
+    setApiChatHistory([]);
+    try {
+      window.sessionStorage.removeItem(chatStorageKey);
+    } catch {
+      // ignore
     }
   };
 
   const handleSubmitChat = async (e: React.FormEvent) => {
     e.preventDefault();
     await sendChefMessage(chatInput);
-  };
-
-  const handleChefApply = async (proposalId: string) => {
-    const targetId = activeChainId || 'workspace';
-    try {
-      const upd = await apiFetch<ChefProposal>(`/api/chains/${targetId}/chef/${proposalId}/apply`, {
-        method: 'POST',
-      });
-      setChefHistory((prev) => prev.map((p) => (p.id === proposalId ? upd : p)));
-      await loadData();
-      notify('Proposition du Chef appliquée et versionnée.');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Impossible d'appliquer la proposition.");
-    }
-  };
-
-  const handleChefReject = async (proposalId: string) => {
-    const targetId = activeChainId || 'workspace';
-    try {
-      const upd = await apiFetch<ChefProposal>(`/api/chains/${targetId}/chef/${proposalId}/reject`, {
-        method: 'POST',
-      });
-      setChefHistory((prev) => prev.map((p) => (p.id === proposalId ? upd : p)));
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Impossible de refuser la proposition.');
-    }
   };
 
   const activeAgents = useMemo<ActiveAgentAvatar[]>(() => {
@@ -686,7 +747,7 @@ export const CockpitPage: React.FC = () => {
                   </div>
                   {onboarding?.configured_orchestrator ? (
                     <div className="truncate font-mono text-[10px] text-success">
-                      ● {onboarding.configured_orchestrator}
+                      ● {onboarding.configured_orchestrator} · API /v1
                     </div>
                   ) : needsOrchestrator ? (
                     <div className="truncate font-mono text-[10px] text-on-surface-variant">
@@ -695,6 +756,17 @@ export const CockpitPage: React.FC = () => {
                   ) : null}
                 </div>
               </div>
+              {apiChatHistory.length > 0 && (
+                <button
+                  type="button"
+                  disabled={sending}
+                  onClick={handleClearApiChat}
+                  title="Nouvelle conversation"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-outline-variant bg-surface-container-low text-on-surface-variant transition hover:border-primary hover:text-on-surface disabled:opacity-40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
 
@@ -803,180 +875,80 @@ export const CockpitPage: React.FC = () => {
                     : `Activer ${selectedOrchCandidate || onboarding.recommended_orchestrator.id}`}
                 </button>
               </div>
-            ) : chefHistory.length === 0 ? (
+            ) : apiChatHistory.length === 0 ? (
               <div className="space-y-2.5 rounded-md bg-surface-container-low p-3 text-xs leading-relaxed text-on-surface-variant">
-                {needsChains && onboarding ? (
-                  <>
-                    <p>
-                      <strong className="text-on-surface">
-                        Orchestrateur prêt ({onboarding.configured_orchestrator}) !
-                      </strong>{' '}
-                      Aucune chaîne n&apos;est encore créée. Dites-moi ce que vous voulez faire et je vous proposerai les agents et la chaîne adaptés :
-                    </p>
-                    <div className="flex flex-col gap-1.5">
-                      {onboarding.starter_intents.map((intent) => (
-                        <button
-                          key={intent.label}
-                          type="button"
-                          onClick={() => sendChefMessage(intent.prompt)}
-                          className="rounded border border-outline-variant bg-surface-container px-2.5 py-1.5 text-left text-[11px] text-primary transition hover:border-primary"
-                        >
-                          <div className="font-medium">{intent.label}</div>
-                          <div className="text-[10px] text-on-surface-variant">{intent.pole}</div>
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <p>
-                      Demandez à l’Orchestrateur d’organiser vos{' '}
-                      <strong className="text-on-surface">chaînes d’agents</strong> et vos{' '}
-                      <strong className="text-on-surface">modèles</strong>.
-                    </p>
-                    <div className="flex flex-col gap-1.5">
-                      {CHEF_SUGGESTIONS.map((s) => (
-                        <button
-                          key={s}
-                          type="button"
-                          onClick={() => sendChefMessage(s)}
-                          className="rounded border border-outline-variant bg-surface-container px-2.5 py-1.5 text-left text-[11px] text-primary transition hover:border-primary"
-                        >
-                          « {s} »
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                )}
+                <p>
+                  Parlez directement à l&apos;<strong className="text-on-surface">Orchestrateur Nexus</strong> exactement comme via l&apos;API OpenAI (<code className="rounded bg-surface-container-high px-1 py-0.5 font-mono text-[10px] text-secondary">/v1/chat/completions</code>) : routage Boss, agents spécialisés, RAG et suivi en direct dans le graphe.
+                </p>
+                <div className="flex flex-col gap-1.5">
+                  {API_CHAT_SUGGESTIONS.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => sendChefMessage(s)}
+                      className="rounded border border-outline-variant bg-surface-container px-2.5 py-1.5 text-left text-[11px] text-primary transition hover:border-primary"
+                    >
+                      « {s} »
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : null}
-            {chefHistory.map((item) => (
-              <div key={item.id} className="space-y-2">
-                <div className="flex flex-col items-end gap-1">
+            {apiChatHistory.map((item) =>
+              item.role === 'user' ? (
+                <div key={item.id} className="flex flex-col items-end gap-1">
                   <span className="font-label text-[10px] text-on-surface-variant">
-                    Vous • {formatTimeFr(item.created_at)}
+                    Vous • {formatTimeFr(item.createdAt)}
                   </span>
                   <div className="max-w-[92%] rounded-md bg-primary p-2.5 text-xs text-on-primary">
-                    {item.user_request}
+                    {item.content}
                   </div>
                 </div>
-                <div className="space-y-2 rounded-md border border-outline-variant bg-surface-container-low p-2.5 text-xs text-on-surface">
-                  {(() => {
-                    const choices =
-                      item.diff_summary?.length > 0
-                        ? []
-                        : extractInteractiveChoices(item.assistant_reply, item.mode_used);
-                    const isCatalogMenu =
-                      String(item.mode_used) === 'catalog' ||
-                      item.assistant_reply.includes("Voici les chaînes d'entreprise prêtes à créer");
-                    const displayText =
-                      isCatalogMenu && choices.length > 0
-                        ? 'Quelle chaîne d’agents souhaites-tu créer ?'
-                        : item.assistant_reply;
-                    const customVal = customReplies[item.id] || '';
-                    const chosenAnswer = answeredChoices[item.id];
-                    return (
-                      <>
-                        <div className="space-y-0.5 leading-relaxed">
-                          {renderMarkdownBlock(displayText)}
-                        </div>
-                        {chosenAnswer ? (
-                          <div className="mt-1.5 inline-flex items-center gap-1.5 rounded-md border border-success/30 bg-success/10 px-2 py-0.5 text-[10px] font-medium text-success">
-                            <Check className="h-3 w-3 shrink-0" />
-                            <span>{chosenAnswer}</span>
-                          </div>
-                        ) : choices.length > 0 && (
-                          <div className="mt-2 space-y-1.5 rounded-lg border border-primary/30 bg-surface-container/70 p-2">
-                            <div className="flex flex-wrap gap-1">
-                              {choices.map((c, ci) => (
-                                <button
-                                  key={ci}
-                                  type="button"
-                                  disabled={sending}
-                                  onClick={() => {
-                                    setAnsweredChoices((prev) => ({ ...prev, [item.id]: c.label }));
-                                    sendChefMessage(c.prompt);
-                                  }}
-                                  className="inline-flex items-center gap-1.5 rounded-md border border-outline-variant bg-surface-container-lowest px-2 py-1 text-left text-[10px] font-medium text-on-surface transition hover:border-primary hover:bg-primary/15 hover:text-primary disabled:opacity-40"
-                                >
-                                  <span className="font-mono text-[9px] text-primary">{ci + 1}</span>
-                                  <span>{c.label}</span>
-                                </button>
-                              ))}
-                            </div>
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                const v = customVal.trim();
-                                if (!v || sending) return;
-                                setAnsweredChoices((prev) => ({ ...prev, [item.id]: v }));
-                                setCustomReplies((prev) => ({ ...prev, [item.id]: '' }));
-                                sendChefMessage(v);
-                              }}
-                              className="flex items-center gap-1.5 pt-0.5"
-                            >
-                              <input
-                                type="text"
-                                value={customVal}
-                                onChange={(e) =>
-                                  setCustomReplies((prev) => ({ ...prev, [item.id]: e.target.value }))
-                                }
-                                placeholder="Autre réponse personnalisée..."
-                                className="flex-1 rounded border border-outline-variant bg-surface-container-lowest px-2 py-1 text-[10px] text-on-surface placeholder:text-on-surface-variant/70 outline-none focus:border-primary"
-                              />
-                              <button
-                                type="submit"
-                                disabled={sending || !customVal.trim()}
-                                className="inline-flex h-6 items-center justify-center rounded bg-primary px-2 text-[10px] font-semibold text-on-primary transition hover:opacity-90 disabled:opacity-40"
-                              >
-                                Envoyer
-                              </button>
-                            </form>
-                          </div>
-                        )}
-                      </>
-                    );
-                  })()}
-                  {item.diff_summary?.length > 0 && (
-                    <div className="space-y-1.5 rounded border border-outline-variant bg-surface-container p-2 text-[11px]">
-                      {item.diff_summary.map((d, i) => (
-                        <div key={i} className="space-y-1">
-                          <div className="font-semibold text-primary">{d.field}</div>
-                          <div className="rounded bg-error-container/50 px-2 py-0.5 text-on-error-container">
-                            Avant : {d.before}
-                          </div>
-                          <div className="rounded bg-success-container/60 px-2 py-0.5 text-on-success-container">
-                            Après : {d.after}
-                          </div>
-                        </div>
-                      ))}
-                      {item.status === 'pending' && (
-                        <div className="flex gap-1.5 pt-1">
-                          <button
-                            onClick={() => handleChefApply(item.id)}
-                            className="inline-flex flex-1 items-center justify-center gap-1 rounded bg-success-container px-2 py-1 text-[11px] font-semibold text-on-success-container hover:brightness-110"
-                          >
-                            <Check className="h-3 w-3" /> Valider
-                          </button>
-                          <button
-                            onClick={() => handleChefReject(item.id)}
-                            className="inline-flex items-center justify-center gap-1 rounded border border-outline-variant bg-surface-container-lowest px-2 py-1 text-[11px] text-on-surface-variant"
-                          >
-                            <XCircle className="h-3 w-3" /> Refuser
-                          </button>
-                        </div>
+              ) : (
+                <div
+                  key={item.id}
+                  className="space-y-2 rounded-md border border-outline-variant bg-surface-container-low p-2.5 text-xs text-on-surface"
+                >
+                  {(item.model || item.routedTo || item.streaming) && (
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-on-surface-variant">
+                      {item.model && (
+                        <span className="rounded bg-surface-container-high px-1.5 py-0.5 text-secondary">
+                          {item.model}
+                        </span>
                       )}
-                      {item.status === 'applied' && (
-                        <div className="text-[10px] font-semibold text-success">✓ Appliqué & versionné</div>
+                      {item.routedTo && (
+                        <span className="rounded bg-primary/10 px-1.5 py-0.5 text-primary">
+                          {item.routedTo}
+                        </span>
                       )}
-                      {item.status === 'rejected' && (
-                        <div className="text-[10px] font-medium text-on-surface-variant">Proposition refusée</div>
+                      {item.streaming && (
+                        <span className="inline-flex items-center gap-1 text-primary">
+                          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-primary" />
+                          En direct…
+                        </span>
                       )}
                     </div>
                   )}
+                  {item.reasoning && (
+                    <details className="rounded border border-outline-variant/60 bg-surface-container/60 px-2 py-1.5 text-[11px] text-on-surface-variant">
+                      <summary className="cursor-pointer font-mono text-[10px] font-semibold text-primary">
+                        Routage &amp; réflexion Orchestrateur
+                      </summary>
+                      <div className="mt-1.5 whitespace-pre-wrap font-mono text-[10px] leading-relaxed">
+                        {item.reasoning}
+                      </div>
+                    </details>
+                  )}
+                  <div className="space-y-0.5 leading-relaxed">
+                    {item.content
+                      ? renderMarkdownBlock(item.content)
+                      : item.streaming
+                        ? <span className="text-on-surface-variant">Orchestration en cours…</span>
+                        : null}
+                  </div>
                 </div>
-              </div>
-            ))}
+              ),
+            )}
 
             {sending && (
               <div className="rounded-md bg-surface-container-low p-2.5 text-xs text-secondary">
@@ -998,9 +970,7 @@ export const CockpitPage: React.FC = () => {
               placeholder={
                 needsOrchestrator
                   ? "Validez d'abord l'IA de l'Orchestrateur ci-dessus…"
-                  : needsChains
-                    ? 'Que souhaitez-vous faire ? (code, support, mails…)'
-                    : 'Organiser la chaîne ou les modèles…'
+                  : 'Parlez à l’Orchestrateur (mode API /v1)…'
               }
               className="flex-1 rounded-md border border-outline-variant bg-surface-container-lowest px-3 py-2 text-xs text-on-surface placeholder:text-on-surface-variant focus:border-primary focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
             />
@@ -1015,63 +985,31 @@ export const CockpitPage: React.FC = () => {
           </form>
         </aside>
 
-        {/* COLONNE CENTRALE : Open-space + Chaîne active */}
+        {/* COLONNE CENTRALE : Usine 3D plein cadre + Log des graphes d'exécution */}
         <div className="flex min-h-0 flex-col gap-4 lg:overflow-hidden">
-          {/* Cluster : Quartier Général Pixel-Art */}
-          <section className="flex shrink-0 flex-col gap-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest p-4">
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="font-display text-lg font-bold tracking-tight text-on-surface">
-                Cluster
-              </h2>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={purging || activeModels.length <= 1}
-                  onClick={handleUnloadIdle}
-                  title="Renvoyer tous les modèles ouvriers en salle de repos (garde uniquement l’Orchestrateur)"
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-outline-variant bg-surface-container-low px-2.5 text-[11px] font-semibold text-on-surface-variant transition hover:border-primary hover:bg-surface-container hover:text-on-surface disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Eraser className="h-3.5 w-3.5" />
-                  <span>{purging ? 'Nettoyage…' : 'Vider inactifs'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setInactiveOpen(true)}
-                  title="Tous les modèles au repos"
-                  className="relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-outline-variant bg-surface-container-low text-on-surface hover:bg-surface-container"
-                >
-                  <Package className="h-4 w-4" />
-                  <span className="absolute -right-2 -top-2 inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1 font-mono text-[11px] font-semibold text-on-primary">
-                    {inactiveModels.length}
-                  </span>
-                </button>
-              </div>
-            </div>
-
-            <PixelClusterHQ
+          <section className="relative flex min-h-[460px] flex-[2] flex-col overflow-hidden rounded-lg border border-outline-variant bg-[#131820]">
+            <Factory3DClusterHQ
               activeModels={activeModels}
               activeAgents={activeAgents}
               inactiveModels={restingAssignedModels}
               selectedModelId={selectedModelId}
-              busyModel={busyModel}
+              vramTotalGb={cluster?.vram_total_gb ?? 0}
               vramFreeGb={cluster?.vram_free_gb ?? 0}
-              storagePct={cluster?.storage_pct ?? 0}
-              modelsDiskGb={cluster?.models_disk_gb ?? 0}
+              gpuName={cluster?.gpus?.[0]?.name || cluster?.cluster_label}
+              storageUsedGb={cluster?.storage_used_gb}
+              storageTotalGb={cluster?.storage_total_gb}
               archiveFilesCount={cluster?.archive_files_count ?? 0}
-              tick={tick}
               onSelectModel={(id) => {
                 setSelectedChainNode(null);
                 setSelectedModelId(id);
               }}
               onLoadModel={handleLoadModel}
               onUnloadModel={handleUnloadModel}
-              onOpenAllInactive={() => setInactiveOpen(true)}
-              onOpenArchives={() => setArchivesOpen(true)}
             />
           </section>
 
           {/* Log des graphes d'exécution en direct (remplace la zone Chaînes d'agents) */}
-          <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-outline-variant bg-surface-container-lowest">
+          <section className="flex min-h-[200px] flex-1 flex-col overflow-hidden rounded-lg border border-outline-variant bg-surface-container-lowest">
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-outline-variant bg-surface-container-low/50 px-4 py-2.5">
               <div className="flex items-center gap-2">
                 <GitBranch className="h-4 w-4 text-primary" />
